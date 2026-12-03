@@ -333,11 +333,79 @@ async def entrypoint(ctx: JobContext) -> None:
             },
         )
 
+    watcher_closed = False
+
+    async def _stuck_tool_watcher() -> None:
+        """Watch for tools hung >11s (past 10s MCP timeout), trigger calm fallback once, and reconcile safely."""
+        handled_started_at: float | None = None
+        while not watcher_closed:
+            await asyncio.sleep(0.5)
+            started_at = agent.last_tool_started_at
+            if started_at is None or started_at == handled_started_at:
+                continue
+            if (time.perf_counter() - started_at) <= 11.0:
+                continue
+
+            handled_started_at = started_at
+            same_key = agent.turn_last_idempotency_key or agent.workflow_state.get("last_idempotency_key")
+            agent.speak_slow_fallback_once()
+
+            if same_key:
+                reconcile_instr = (
+                    f"The previous clinic tool call timed out. Call get_operation_status with the exact same "
+                    f"idempotency_key '{same_key}' (NEVER mint a new idempotency key and NEVER retry book, reschedule, or cancel). "
+                    "If the operation is still unknown or failed, call create_handoff_ticket."
+                )
+            else:
+                reconcile_instr = (
+                    "The previous clinic tool call timed out. Do NOT claim any booking succeeded and NEVER mint a new "
+                    "idempotency key; call create_handoff_ticket so the clinic desk can assist."
+                )
+
+            reconcile_failed = False
+            try:
+                await asyncio.wait_for(session.generate_reply(instructions=reconcile_instr), timeout=15.0)
+            except Exception:
+                reconcile_failed = True
+            finally:
+                if agent.last_tool_started_at == handled_started_at:
+                    agent.last_tool_started_at = None
+
+            if reconcile_failed or (not agent.turn_handoff_status and not agent.turn_db_verified):
+                emit_telemetry(
+                    "escalation_needed",
+                    {"reason": "stuck_tool_timeout", "idempotency_key": same_key},
+                    agent.turn_id,
+                )
+                is_hi = agent.caller_language in ("hi", "hinglish")
+                honest_line = (
+                    "Maaf kijiye, abhi clinic system jawab nahi de raha hai. Kripya thodi der baad dubara koshish karein ya reception par call karein."
+                    if is_hi
+                    else "I'm sorry, the clinic system is not responding right now. Please try again in a moment or contact our reception desk directly."
+                )
+                try:
+                    session.say(honest_line, add_to_chat_ctx=False, allow_interruptions=True)
+                except Exception:
+                    pass
+
+    watcher_task = asyncio.create_task(_stuck_tool_watcher())
+
+    async def _shutdown_cleanup() -> None:
+        nonlocal watcher_closed
+        watcher_closed = True
+        if not watcher_task.done():
+            watcher_task.cancel()
+        await _flush_final_usage()
+
     @session.on("close")
     def _on_close(_ev: Any) -> None:
+        nonlocal watcher_closed
+        watcher_closed = True
+        if not watcher_task.done():
+            watcher_task.cancel()
         asyncio.create_task(_flush_final_usage())
 
-    ctx.add_shutdown_callback(_flush_final_usage)
+    ctx.add_shutdown_callback(_shutdown_cleanup)
     await session.start(agent=agent, room=ctx.room)
 
 

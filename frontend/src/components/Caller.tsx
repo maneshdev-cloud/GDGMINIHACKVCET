@@ -113,6 +113,86 @@ export function Caller(props: CallerProps) {
   return <ConnectedCaller {...props} />;
 }
 
+function deriveLiveStatus(
+  agentState: string,
+  events: CallEventItem[],
+): { label: string; tone: "green" | "amber" | "blue" | "" } {
+  const maxTurnId = events.reduce((max, ev) => (ev.turn_id > max ? ev.turn_id : max), -1);
+  const turnEvents = maxTurnId >= 0 ? events.filter((ev) => ev.turn_id === maxTurnId) : [];
+
+  const hasTurnDbReceipt = turnEvents.some((ev) => {
+    if (ev.event_type === "tool_result") {
+      const toolName = String(ev.payload?.tool ?? "");
+      const out = (ev.payload?.output ?? {}) as Record<string, unknown>;
+      return (
+        out.db_verified === true &&
+        (toolName === "book_appointment" ||
+          toolName === "reschedule_appointment" ||
+          toolName === "cancel_appointment" ||
+          toolName === "get_operation_status" ||
+          out.committed === true ||
+          out.operation === "book" ||
+          out.operation === "reschedule" ||
+          out.operation === "cancel")
+      );
+    }
+    return (
+      (ev.event_type === "db_verified" || ev.event_type === "reconciled") &&
+      ev.payload?.db_verified === true
+    );
+  });
+
+  if (hasTurnDbReceipt) {
+    return { label: "Booking verified", tone: "green" };
+  }
+
+  const stateChanges = turnEvents.filter((ev) => ev.event_type === "state_change");
+  const latestStateChange = stateChanges.length ? stateChanges[stateChanges.length - 1] : null;
+  const toolResults = turnEvents.filter((ev) => ev.event_type === "tool_result");
+  const latestToolEv = toolResults.length ? toolResults[toolResults.length - 1] : null;
+  const latestToolOutput = (latestToolEv?.payload?.output ?? {}) as Record<string, unknown>;
+  const latestEvent = turnEvents.length ? turnEvents[turnEvents.length - 1] : null;
+
+  if (
+    latestStateChange?.payload?.state === "UNKNOWN" ||
+    latestToolOutput.error === "TIMEOUT_UNKNOWN" ||
+    latestEvent?.event_type === "timeout_unknown"
+  ) {
+    return { label: "Verifying transaction status...", tone: "amber" };
+  }
+
+  if (agentState === "thinking") {
+    const toolName = String(latestToolEv?.payload?.tool ?? "");
+    if (toolName === "list_available_slots") {
+      return { label: "Checking available slots...", tone: "blue" };
+    }
+    if (toolName === "search_business_facts") {
+      return { label: "Checking clinic info...", tone: "blue" };
+    }
+    if (
+      toolName === "book_appointment" ||
+      toolName === "reschedule_appointment" ||
+      toolName === "cancel_appointment"
+    ) {
+      return { label: "Confirming with clinic database...", tone: "amber" };
+    }
+    if (toolName === "get_operation_status") {
+      return { label: "Verifying transaction status...", tone: "amber" };
+    }
+    return { label: "Understanding your request...", tone: "amber" };
+  }
+
+  if (agentState === "listening") {
+    return { label: "VeriDesk is listening...", tone: "blue" };
+  }
+
+  if (agentState === "speaking") {
+    return { label: "VeriDesk is responding...", tone: "blue" };
+  }
+
+  return { label: "Connected — ready when you speak...", tone: "" };
+}
+
 function ConnectedCaller({
   roomName,
   verifiedPatientId,
@@ -180,6 +260,12 @@ function ConnectedCaller({
   const stateColor =
     state === "speaking" ? "green" : state === "thinking" ? "amber" : state === "listening" ? "blue" : "";
 
+  const liveStatus = deriveLiveStatus(state, polledEvents);
+  const statusBorder =
+    liveStatus.tone === "green" ? "#86efac" : liveStatus.tone === "amber" ? "#fcd34d" : "#7dd3fc";
+  const statusText =
+    liveStatus.tone === "green" ? "#bbf7d0" : liveStatus.tone === "amber" ? "#fde68a" : "#bae6fd";
+
   const transcriptEvents = polledEvents.filter((ev) => ev.event_type === "transcript");
 
   return (
@@ -202,6 +288,37 @@ function ConnectedCaller({
             </span>
           )}
         </div>
+      </div>
+
+      <div
+        className="event-item"
+        aria-live="polite"
+        aria-label="Current turn status"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          borderColor: statusBorder,
+          background: "#0f172a",
+          color: "#f8fafc",
+          fontWeight: 600,
+        }}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+          <span
+            aria-hidden="true"
+            style={{
+              width: 9,
+              height: 9,
+              borderRadius: "999px",
+              background: statusBorder,
+              display: "inline-block",
+              flexShrink: 0,
+            }}
+          />
+          <span style={{ color: statusText }}>{liveStatus.label}</span>
+        </span>
       </div>
 
       <SyntheticCallerStrip />

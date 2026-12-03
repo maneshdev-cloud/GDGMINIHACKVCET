@@ -196,10 +196,13 @@ class ClinicConcierge(Agent):
         self.turn_handoff_status: str | None = None
         self.blocked_unverified_count: int = 0
 
-        # Slow-tool timing & optional filler state
+        # Slow-tool / LLM timeout recovery state (shared once-per-turn fallback flag)
+        self.llm_chunk_timeout_s: float = 10.0
         self.last_tool_started_at: float | None = None
+        self.turn_last_idempotency_key: str | None = None
         self._tool_ack_task: asyncio.Task[None] | None = None
         self._ack_spoken_this_turn: bool = False
+        self.slow_fallback_spoken_this_turn: bool = False
 
         self.workflow_state: dict[str, Any] = {
             "phase": "IDLE",
@@ -233,7 +236,7 @@ class ClinicConcierge(Agent):
         async def _delayed_ack() -> None:
             try:
                 await asyncio.sleep(0.75)
-                if self._ack_spoken_this_turn:
+                if self._ack_spoken_this_turn or self.slow_fallback_spoken_this_turn:
                     return
                 self._ack_spoken_this_turn = True
                 is_hi = self.caller_language in ("hi", "hinglish")
@@ -257,6 +260,51 @@ class ClinicConcierge(Agent):
         except RuntimeError:
             pass
 
+    def speak_slow_fallback_once(self) -> bool:
+        """Speak the calm slow/error notice at most once per turn (shared by LLM node and tool watcher)."""
+        if self.slow_fallback_spoken_this_turn or os.getenv("RUN_LIVE_EVALS", "0") == "1":
+            return False
+        self.slow_fallback_spoken_this_turn = True
+        self._cancel_pending_tool_ack()
+        is_hi = self.caller_language in ("hi", "hinglish")
+        phrase = (
+            "System thoda slow hai, ek second..."
+            if is_hi
+            else "The system is taking a moment, let me check..."
+        )
+        try:
+            sess = self.session
+            if sess is not None:
+                sess.say(phrase, add_to_chat_ctx=False, allow_interruptions=True)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _honest_slow_error_sentence(self) -> str:
+        if self.caller_language in ("hi", "hinglish"):
+            return "Maaf kijiye, abhi clinic system se jawab nahi mil raha hai. Kripya thodi der baad dubara koshish karein ya desk se judne ko kahein."
+        return "I'm sorry, the clinic system is not responding right now. Please try again in a moment or ask to connect to the clinic desk."
+
+    def _capture_tool_call_idempotency(self, tool_calls: list[Any]) -> None:
+        """Persist idempotency_key as soon as LLM emits a tool call so stuck-tool recovery reuses it."""
+        for tc in tool_calls:
+            raw_args = getattr(tc, "arguments", None)
+            args: dict[str, Any] | None = None
+            if isinstance(raw_args, dict):
+                args = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    parsed = json.loads(raw_args)
+                    if isinstance(parsed, dict):
+                        args = parsed
+                except Exception:
+                    args = None
+            if args and isinstance(args.get("idempotency_key"), str) and args["idempotency_key"].strip():
+                ikey = args["idempotency_key"].strip()
+                self.turn_last_idempotency_key = ikey
+                self.workflow_state["last_idempotency_key"] = ikey
+
     def reset_for_new_turn(self) -> None:
         """Reset turn-scoped DB receipts so earlier turns' proofs never authorize new mutations."""
         self._cancel_pending_tool_ack()
@@ -266,7 +314,9 @@ class ClinicConcierge(Agent):
         self.turn_last_error = None
         self.turn_handoff_status = None
         self.last_tool_started_at = None
+        self.turn_last_idempotency_key = None
         self._ack_spoken_this_turn = False
+        self.slow_fallback_spoken_this_turn = False
         self.workflow_state["next_idempotency_hint"] = f"op-{self.turn_id}-{uuid.uuid4().hex[:6]}"
         self._emit("state_change", {"state": "LISTENING_DONE", "turn_id": self.turn_id})
 
@@ -471,59 +521,113 @@ class ClinicConcierge(Agent):
         tools: list[llm.Tool],
         model_settings: ModelSettings,
     ) -> AsyncGenerator[ChatChunk | str, None]:
-        """Stream tool calls immediately; verify complete sentences before passing to TTS/chat."""
+        """Stream tool calls immediately; handle 10s silence/error fallbacks and verify sentences before TTS."""
         self._sync_receipts_from_chat_ctx(chat_ctx)
 
         buffer = ""
         last_id = "veridesk-chunk"
         last_usage = None
         emitted_text = False
+        next_task: asyncio.Task[Any] | None = None
+        retried_timeout = False
 
-        raw_stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
-        if hasattr(raw_stream, "__await__"):
-            raw_stream = await raw_stream
+        try:
+            raw_stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+            if hasattr(raw_stream, "__await__"):
+                raw_stream = await raw_stream
+            raw_iter = raw_stream.__aiter__()
 
-        async for chunk in raw_stream:
-            if isinstance(chunk, str):
-                buffer += chunk
-            elif isinstance(chunk, ChatChunk):
-                last_id = chunk.id or last_id
-                if chunk.usage is not None:
-                    last_usage = chunk.usage
-                if chunk.delta:
-                    if chunk.delta.tool_calls:
-                        self.last_tool_started_at = time.perf_counter()
-                        if not emitted_text and not buffer.strip():
-                            tool_names = [getattr(tc, "name", "") for tc in chunk.delta.tool_calls]
-                            self._schedule_slow_tool_ack(tool_names)
-                        yield ChatChunk(
-                            id=last_id,
-                            delta=ChoiceDelta(
-                                role=chunk.delta.role or "assistant",
-                                tool_calls=chunk.delta.tool_calls,
-                                extra=chunk.delta.extra,
-                            ),
-                        )
-                    if chunk.delta.content:
-                        buffer += chunk.delta.content
-            else:
-                yield chunk
+            while True:
+                if next_task is None:
+                    next_task = asyncio.ensure_future(raw_iter.__anext__())
 
-            # Flush complete sentences immediately (supports EN punctuation + Hindi purna viram)
-            parts = _SENTENCE_SPLIT_RE.split(buffer)
-            if len(parts) > 1:
-                for sentence in parts[:-1]:
-                    safe_sentence, allowed, _ = self.enforce_response_gate(sentence)
-                    if safe_sentence:
-                        emitted_text = True
-                        yield ChatChunk(
-                            id=last_id,
-                            delta=ChoiceDelta(role="assistant", content=safe_sentence + " "),
-                        )
-                    if not allowed:
-                        buffer = ""
-                        return
-                buffer = parts[-1]
+                done, _ = await asyncio.wait({next_task}, timeout=self.llm_chunk_timeout_s)
+                if next_task not in done:
+                    if not retried_timeout:
+                        retried_timeout = True
+                        self._emit("llm_timeout", {"retry": 1, "timeout_s": self.llm_chunk_timeout_s})
+                        self.speak_slow_fallback_once()
+                        continue
+
+                    next_task.cancel()
+                    try:
+                        await next_task
+                    except BaseException:
+                        pass
+                    next_task = None
+                    self._emit("llm_timeout", {"retry": 2, "giving_up": True})
+                    yield ChatChunk(
+                        id=last_id,
+                        delta=ChoiceDelta(role="assistant", content=self._honest_slow_error_sentence()),
+                        usage=last_usage,
+                    )
+                    return
+
+                try:
+                    chunk = next_task.result()
+                except StopAsyncIteration:
+                    next_task = None
+                    break
+                next_task = None
+
+                if isinstance(chunk, str):
+                    buffer += chunk
+                elif isinstance(chunk, ChatChunk):
+                    last_id = chunk.id or last_id
+                    if chunk.usage is not None:
+                        last_usage = chunk.usage
+                    if chunk.delta:
+                        if chunk.delta.tool_calls:
+                            self.last_tool_started_at = time.perf_counter()
+                            self._capture_tool_call_idempotency(list(chunk.delta.tool_calls))
+                            if not emitted_text and not buffer.strip():
+                                tool_names = [getattr(tc, "name", "") for tc in chunk.delta.tool_calls]
+                                self._schedule_slow_tool_ack(tool_names)
+                            yield ChatChunk(
+                                id=last_id,
+                                delta=ChoiceDelta(
+                                    role=chunk.delta.role or "assistant",
+                                    tool_calls=chunk.delta.tool_calls,
+                                    extra=chunk.delta.extra,
+                                ),
+                            )
+                        if chunk.delta.content:
+                            buffer += chunk.delta.content
+                else:
+                    yield chunk
+
+                # Flush complete sentences immediately (supports EN punctuation + Hindi purna viram)
+                parts = _SENTENCE_SPLIT_RE.split(buffer)
+                if len(parts) > 1:
+                    for sentence in parts[:-1]:
+                        safe_sentence, allowed, _ = self.enforce_response_gate(sentence)
+                        if safe_sentence:
+                            emitted_text = True
+                            yield ChatChunk(
+                                id=last_id,
+                                delta=ChoiceDelta(role="assistant", content=safe_sentence + " "),
+                            )
+                        if not allowed:
+                            buffer = ""
+                            return
+                    buffer = parts[-1]
+
+        except Exception as exc:
+            self._cancel_pending_tool_ack()
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+                try:
+                    await next_task
+                except BaseException:
+                    pass
+            self._emit("llm_error", {"error": str(exc)[:180]})
+            self.speak_slow_fallback_once()
+            yield ChatChunk(
+                id=last_id,
+                delta=ChoiceDelta(role="assistant", content=self._honest_slow_error_sentence()),
+                usage=last_usage,
+            )
+            return
 
         if buffer.strip() or last_usage is not None:
             safe_tail, _, _ = self.enforce_response_gate(buffer)

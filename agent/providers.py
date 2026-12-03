@@ -151,6 +151,11 @@ def build_llm(llm_provider: str | None = None) -> llm.LLM:
     )
 
 
+def is_preemptive_generation_enabled() -> bool:
+    """Return True when PREEMPTIVE_GENERATION is enabled (defaults to False to conserve Gemini RPD)."""
+    return os.getenv("PREEMPTIVE_GENERATION", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def build_vad_and_turn_handling(
     speech_provider: str | None = None,
     prewarmed_vad: vad.VAD | None = None,
@@ -158,7 +163,7 @@ def build_vad_and_turn_handling(
     """Build local VAD + CPU turn detector + preemptive generation + backchannel-safe interruptions."""
     provider, _ = resolve_effective_providers(speech_provider=speech_provider)
     preemptive_cfg = {
-        "enabled": True,
+        "enabled": is_preemptive_generation_enabled(),
         "preemptive_tts": False,
         "max_speech_duration": 10.0,
         "max_retries": 2,

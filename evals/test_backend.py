@@ -415,6 +415,7 @@ def test_fastapi_rest_endpoints_and_provider_factory(tmp_path: Path, monkeypatch
 
     assert client.post("/api/demo/reset", headers=op_headers).status_code == 200
 
+    monkeypatch.setenv("PREEMPTIVE_GENERATION", "true")
     for sp in ("deepgram", "sarvam"):
         assert build_stt(sp) is not None
         assert build_tts(sp) is not None
@@ -455,9 +456,21 @@ def test_optional_sarvam_graceful_fallback(monkeypatch: pytest.MonkeyPatch):
         assert type(build_stt()).__name__ == "STT"
         assert type(build_tts()).__name__ == "TTS"
         assert type(build_llm()).__name__ == "LLM"
+        monkeypatch.setenv("PREEMPTIVE_GENERATION", "true")
         vad_inst, th = build_vad_and_turn_handling()
         assert vad_inst is not None
         assert th["preemptive_generation"]["enabled"] is True
+
+
+def test_preemptive_generation_defaults_false(monkeypatch: pytest.MonkeyPatch):
+    """Verify PREEMPTIVE_GENERATION defaults to False when unset."""
+    from agent.providers import build_vad_and_turn_handling
+
+    monkeypatch.delenv("PREEMPTIVE_GENERATION", raising=False)
+    for sp in ("deepgram", "sarvam"):
+        _, th = build_vad_and_turn_handling(sp)
+        assert th["preemptive_generation"]["enabled"] is False
+        assert th["preemptive_generation"]["preemptive_tts"] is False
 
 
 def test_bilingual_gate_prewarm_and_payload_compaction():
