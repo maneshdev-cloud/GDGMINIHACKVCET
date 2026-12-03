@@ -1,218 +1,728 @@
-import { Activity, CheckCircle2, ShieldAlert, FileCheck2, Clock } from "lucide-react";
-import type { CallEventItem, LatencyWaterfall, OverviewResponse, SessionDetail } from "../App.tsx";
+import { Activity, Calendar, CheckCircle2, Clock, AlertCircle, ShieldAlert } from "lucide-react";
+import type { AppointmentItem, CallEventItem } from "../App.tsx";
+import { Loader } from "./ui/loader.tsx";
 
 interface LedgerProps {
-  sessionDetail: SessionDetail | null;
+  connected: boolean;
+  agentVoiceState: string;
+  verifiedPatientId: string | null;
+  verifiedPatientName?: string | null;
+  pendingHandoffCount: number;
   events: CallEventItem[];
-  overview: OverviewResponse | null;
-  clientLatencies: number[];
+  appointments: AppointmentItem[];
 }
 
-function percentile(values: number[], p: number): number | null {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
-  return Math.round(sorted[idx]);
+interface ActionRow {
+  key: string;
+  title: string;
+  detail: string;
+  badgeText: string;
+  badgeTone: "green" | "amber" | "red" | "blue" | "";
+  timeLabel: string;
+  kind: "completed" | "pending" | "alert" | "info";
 }
 
-function stateBadgeClass(state: string): string {
-  if (state === "DB_VERIFIED" || state === "VERIFIED") return "green";
-  if (state === "UNKNOWN" || state === "SLOT_TAKEN") return "amber";
-  if (state === "FORBIDDEN_OTHER_PATIENT" || state === "AUTH_REQUIRED") return "red";
-  return "blue";
+function deriveCurrentStatus(
+  connected: boolean,
+  agentVoiceState: string,
+  events: CallEventItem[],
+  pendingHandoffCount: number,
+): { title: string; subtitle: string; badgeText: string; toneClass: string; orbColor: string; orbShape: "sphere" | "ripple"; speed: number } {
+  if (!connected) {
+    return {
+      title: "Ready for your call",
+      subtitle: "Start a voice call to book, reschedule, cancel, or ask clinic questions.",
+      badgeText: "Ready",
+      toneClass: "",
+      orbColor: "#64748b",
+      orbShape: "sphere",
+      speed: 0.4,
+    };
+  }
+
+  const maxTurnId = events.reduce((max, ev) => (ev.turn_id > max ? ev.turn_id : max), -1);
+  const turnEvents = maxTurnId >= 0 ? events.filter((ev) => ev.turn_id === maxTurnId) : [];
+
+  const verifiedReceipt = turnEvents.find((ev) => {
+    if (ev.event_type === "tool_result") {
+      const out = (ev.payload?.output ?? {}) as Record<string, unknown>;
+      return (
+        out.db_verified === true &&
+        (out.operation === "book" || out.operation === "reschedule" || out.operation === "cancel" || out.committed === true)
+      );
+    }
+    return (ev.event_type === "db_verified" || ev.event_type === "reconciled") && ev.payload?.db_verified === true;
+  });
+
+  if (verifiedReceipt && agentVoiceState !== "listening") {
+    const out = (
+      verifiedReceipt.event_type === "tool_result" ? verifiedReceipt.payload?.output : verifiedReceipt.payload
+    ) as Record<string, unknown>;
+    const bookingRef = out?.booking_id ? ` (${String(out.booking_id)})` : "";
+    const op = String(out?.operation ?? "");
+    const msg =
+      op === "cancel"
+        ? `Cancellation saved in clinic records${bookingRef}.`
+        : op === "reschedule"
+          ? `Updated appointment confirmed${bookingRef}.`
+          : `Appointment confirmed in clinic records${bookingRef}.`;
+    return {
+      title: "Booking verified",
+      subtitle: msg,
+      badgeText: "Completed",
+      toneClass: "green",
+      orbColor: "#10b981",
+      orbShape: "sphere",
+      speed: 1.0,
+    };
+  }
+
+  const stateChanges = turnEvents.filter((ev) => ev.event_type === "state_change");
+  const latestStateChange = stateChanges.length ? stateChanges[stateChanges.length - 1] : null;
+  const toolResults = turnEvents.filter((ev) => ev.event_type === "tool_result");
+  const latestToolEv = toolResults.length ? toolResults[toolResults.length - 1] : null;
+  const latestToolOut = (latestToolEv?.payload?.output ?? {}) as Record<string, unknown>;
+  const latestEvent = turnEvents.length ? turnEvents[turnEvents.length - 1] : null;
+
+  if (
+    latestStateChange?.payload?.state === "UNKNOWN" ||
+    latestToolOut.error === "TIMEOUT_UNKNOWN" ||
+    latestEvent?.event_type === "timeout_unknown"
+  ) {
+    return {
+      title: "Verifying saved status…",
+      subtitle: "Confirming with clinic database before giving an answer.",
+      badgeText: "Verifying",
+      toneClass: "amber",
+      orbColor: "#f59e0b",
+      orbShape: "ripple",
+      speed: 1.2,
+    };
+  }
+
+  if (pendingHandoffCount > 0) {
+    return {
+      title: "Waiting for clinic desk operator…",
+      subtitle: "Your call summary has been forwarded for human assistance.",
+      badgeText: "Pending",
+      toneClass: "amber",
+      orbColor: "#f59e0b",
+      orbShape: "ripple",
+      speed: 1.15,
+    };
+  }
+
+  if (agentVoiceState === "thinking") {
+    const toolName = String(latestToolEv?.payload?.tool ?? "");
+    if (toolName === "list_available_slots") {
+      return {
+        title: "Searching available slots…",
+        subtitle: "Checking open doctor timings matching your request.",
+        badgeText: "In Progress",
+        toneClass: "blue",
+        orbColor: "#38bdf8",
+        orbShape: "sphere",
+        speed: 1.4,
+      };
+    }
+    if (toolName === "search_business_facts") {
+      return {
+        title: "Checking clinic information…",
+        subtitle: "Looking up verified clinic hours, fees, and policies.",
+        badgeText: "In Progress",
+        toneClass: "blue",
+        orbColor: "#38bdf8",
+        orbShape: "sphere",
+        speed: 1.2,
+      };
+    }
+    if (toolName === "book_appointment") {
+      return {
+        title: "Booking your appointment…",
+        subtitle: "Reserving slot and verifying database confirmation.",
+        badgeText: "In Progress",
+        toneClass: "amber",
+        orbColor: "#f59e0b",
+        orbShape: "sphere",
+        speed: 1.2,
+      };
+    }
+    if (toolName === "reschedule_appointment") {
+      return {
+        title: "Updating your appointment…",
+        subtitle: "Moving your booking safely without losing your current slot.",
+        badgeText: "In Progress",
+        toneClass: "amber",
+        orbColor: "#f59e0b",
+        orbShape: "sphere",
+        speed: 1.2,
+      };
+    }
+    if (toolName === "cancel_appointment") {
+      return {
+        title: "Cancelling appointment…",
+        subtitle: "Updating your booking status in clinic records.",
+        badgeText: "In Progress",
+        toneClass: "amber",
+        orbColor: "#f59e0b",
+        orbShape: "sphere",
+        speed: 1.2,
+      };
+    }
+    return {
+      title: "Working on your request…",
+      subtitle: "Checking clinic schedule and patient details.",
+      badgeText: "In Progress",
+      toneClass: "blue",
+      orbColor: "#38bdf8",
+      orbShape: "sphere",
+      speed: 1.2,
+    };
+  }
+
+  if (
+    latestStateChange?.payload?.state === "PROPOSED" ||
+    latestToolOut.error === "CONFIRMATION_REQUIRED"
+  ) {
+    return {
+      title: "Waiting for your confirmation…",
+      subtitle: "Tell VeriDesk which slot you want to confirm.",
+      badgeText: "Pending",
+      toneClass: "amber",
+      orbColor: "#f59e0b",
+      orbShape: "ripple",
+      speed: 1.0,
+    };
+  }
+
+  if (agentVoiceState === "listening") {
+    return {
+      title: "VeriDesk is listening",
+      subtitle: "Speak whenever you're ready.",
+      badgeText: "Listening",
+      toneClass: "green",
+      orbColor: "#10b981",
+      orbShape: "sphere",
+      speed: 1.0,
+    };
+  }
+
+  if (agentVoiceState === "speaking") {
+    return {
+      title: "VeriDesk is speaking",
+      subtitle: "You can interrupt naturally at any time.",
+      badgeText: "Active",
+      toneClass: "blue",
+      orbColor: "#10b981",
+      orbShape: "sphere",
+      speed: 1.1,
+    };
+  }
+
+  return {
+    title: "Connected to Apex Care Clinic",
+    subtitle: "Call audio active.",
+    badgeText: "Connected",
+    toneClass: "green",
+    orbColor: "#10b981",
+    orbShape: "sphere",
+    speed: 1.0,
+  };
 }
 
-export function Ledger({ sessionDetail, events, overview, clientLatencies }: LedgerProps) {
-  const stateEvents = events.filter((e) => e.event_type === "state_change");
-  const currentState = stateEvents.length
-    ? String(stateEvents[stateEvents.length - 1].payload.state ?? "IDLE")
-    : "IDLE";
+function buildActionResults(events: CallEventItem[]): ActionRow[] {
+  const rows: ActionRow[] = [];
+  const coveredDbTurns = new Set<string>();
 
-  const clientP50 = percentile(clientLatencies, 50);
-  const clientP95 = percentile(clientLatencies, 95);
-  const metrics = overview?.metrics;
-  const p50Display = clientP50 ?? metrics?.p50_latency_ms;
-  const p95Display = clientP95 ?? metrics?.p95_latency_ms;
-  const costPerResolved = metrics?.cost_per_resolved_call_usd;
+  // Record turn keys handled by tool_result so db_verified/reconciled doesn't duplicate the same step.
+  for (const ev of events) {
+    if (ev.event_type === "tool_result") {
+      const tool = String(ev.payload?.tool ?? "");
+      if (
+        tool === "book_appointment" ||
+        tool === "reschedule_appointment" ||
+        tool === "cancel_appointment" ||
+        tool === "get_operation_status"
+      ) {
+        coveredDbTurns.add(`${ev.turn_id}-${tool}`);
+      }
+    }
+  }
 
-  const latencyEvents = events.filter((e) => e.event_type === "latency");
-  const latestLatency: LatencyWaterfall | null = latencyEvents.length
-    ? (latencyEvents[latencyEvents.length - 1].payload as LatencyWaterfall)
-    : (metrics?.latest_waterfall ?? null);
-  const latestClientAudio = clientLatencies.length ? clientLatencies[clientLatencies.length - 1] : null;
+  for (const ev of events) {
+    const timeLabel = ev.ts_iso?.slice(11, 19) || "";
+    const p = ev.payload ?? {};
 
-  const proofEvents = events.filter((e) => e.event_type !== "transcript");
+    if (ev.event_type === "tool_result") {
+      const tool = String(p.tool ?? "");
+      const out = (p.output ?? {}) as Record<string, unknown>;
+      const bookingId = out.booking_id ? String(out.booking_id) : "";
+      const doctor = out.doctor_name ? String(out.doctor_name) : "";
+      const when = [out.date_label, out.time_label].filter(Boolean).map(String).join(" at ");
 
-  const formatMs = (v: number | null | undefined) =>
-    v !== null && v !== undefined ? `${Math.round(v)} ms` : "—";
+      if (tool === "verify_caller") {
+        if (out.verified === true) {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: `Action Completed: Identity verified for ${String(out.patient_name ?? out.patient_id ?? "caller")}`,
+            detail: "Your bookings are now unlocked for this call.",
+            badgeText: "Completed",
+            badgeTone: "green",
+            timeLabel,
+            kind: "completed",
+          });
+        } else {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Verification could not be completed",
+            detail: String(out.message ?? "Phone number or PIN did not match."),
+            badgeText: "Notice",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "alert",
+          });
+        }
+        continue;
+      }
+
+      if (tool === "list_available_slots") {
+        const slots = Array.isArray(out.slots) ? out.slots : [];
+        rows.push({
+          key: `act-${ev.id}-${ev.turn_id}`,
+          title: slots.length > 0 ? `Found ${slots.length} available appointment slot(s)` : "No open slots matched that time",
+          detail: slots.length > 0 ? "Waiting for your confirmation on which slot to pick." : String(out.message ?? "Try another day or doctor."),
+          badgeText: slots.length > 0 ? "Pending" : "Notice",
+          badgeTone: slots.length > 0 ? "blue" : "amber",
+          timeLabel,
+          kind: slots.length > 0 ? "pending" : "alert",
+        });
+        continue;
+      }
+
+      if (tool === "search_business_facts") {
+        const matched = out.matched !== false && (Array.isArray(out.facts) ? out.facts.length > 0 : Boolean(out.answer || out.facts));
+        rows.push({
+          key: `act-${ev.id}-${ev.turn_id}`,
+          title: matched ? "Checked verified clinic information" : "Clinic detail not found in verified records",
+          detail: matched ? "Details shared accurately from clinic knowledge base." : "No speculative answer given.",
+          badgeText: matched ? "Checked" : "Not in KB",
+          badgeTone: matched ? "blue" : "",
+          timeLabel,
+          kind: "info",
+        });
+        continue;
+      }
+
+      if (tool === "book_appointment") {
+        if (out.db_verified === true) {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: `Action Completed: Appointment booked${doctor ? ` with ${doctor}` : ""}`,
+            detail: [when, bookingId ? `Ref ${bookingId}` : ""].filter(Boolean).join(" · "),
+            badgeText: "Completed",
+            badgeTone: "green",
+            timeLabel,
+            kind: "completed",
+          });
+        } else if (out.error === "SLOT_TAKEN") {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Requested slot was just taken",
+            detail: "Alternative available slots offered instead.",
+            badgeText: "Slot Taken",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "alert",
+          });
+        } else if (out.error === "CONFIRMATION_REQUIRED") {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Waiting for your confirmation to book",
+            detail: "VeriDesk will save only after you confirm.",
+            badgeText: "Pending",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "pending",
+          });
+        } else if (out.error === "TIMEOUT_UNKNOWN") {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Delayed save response — verifying status",
+            detail: "Checking clinic records before confirming.",
+            badgeText: "Verifying",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "pending",
+          });
+        } else {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Appointment not booked",
+            detail: String(out.message ?? "Could not save booking."),
+            badgeText: "Blocked",
+            badgeTone: "red",
+            timeLabel,
+            kind: "alert",
+          });
+        }
+        continue;
+      }
+
+      if (tool === "reschedule_appointment") {
+        if (out.db_verified === true) {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: `Action Completed: Appointment rescheduled${doctor ? ` with ${doctor}` : ""}`,
+            detail: [when, bookingId ? `Ref ${bookingId}` : ""].filter(Boolean).join(" · "),
+            badgeText: "Completed",
+            badgeTone: "green",
+            timeLabel,
+            kind: "completed",
+          });
+        } else if (out.error === "CONFIRMATION_REQUIRED") {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Waiting for your confirmation to reschedule",
+            detail: "Your existing booking stays safe until confirmed.",
+            badgeText: "Pending",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "pending",
+          });
+        } else if (out.error === "TIMEOUT_UNKNOWN") {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Delayed update response — verifying status",
+            detail: "Checking clinic records before confirming.",
+            badgeText: "Verifying",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "pending",
+          });
+        } else {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Appointment unchanged",
+            detail: String(out.message ?? "Requested slot unavailable; old booking preserved."),
+            badgeText: "Unchanged",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "alert",
+          });
+        }
+        continue;
+      }
+
+      if (tool === "cancel_appointment") {
+        if (out.db_verified === true) {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: `Action Completed: Appointment cancelled${bookingId ? ` (${bookingId})` : ""}`,
+            detail: [doctor, when].filter(Boolean).join(" · ") || "Saved in clinic records.",
+            badgeText: "Completed",
+            badgeTone: "green",
+            timeLabel,
+            kind: "completed",
+          });
+        } else if (out.error === "CONFIRMATION_REQUIRED") {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Waiting for your confirmation to cancel",
+            detail: "Your appointment remains active until confirmed.",
+            badgeText: "Pending",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "pending",
+          });
+        } else {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Cancellation not completed",
+            detail: String(out.message ?? "Your appointment was not modified."),
+            badgeText: "Blocked",
+            badgeTone: "red",
+            timeLabel,
+            kind: "alert",
+          });
+        }
+        continue;
+      }
+
+      if (tool === "get_operation_status") {
+        if (out.db_verified === true) {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: `Action Completed: Verified saved ${String(out.operation ?? "booking")}${bookingId ? ` (${bookingId})` : ""}`,
+            detail: "Confirmed present in clinic records without duplicate changes.",
+            badgeText: "Completed",
+            badgeTone: "green",
+            timeLabel,
+            kind: "completed",
+          });
+        } else {
+          rows.push({
+            key: `act-${ev.id}-${ev.turn_id}`,
+            title: "Checked status: Previous change did not go through",
+            detail: "No appointment was altered.",
+            badgeText: "Not Saved",
+            badgeTone: "amber",
+            timeLabel,
+            kind: "alert",
+          });
+        }
+        continue;
+      }
+
+      if (tool === "create_handoff_ticket") {
+        const isCallback = String(out.status ?? "") === "CALLBACK_TICKET";
+        rows.push({
+          key: `act-${ev.id}-${ev.turn_id}`,
+          title: isCallback ? "Callback request saved for clinic desk" : "Human desk handoff requested",
+          detail: String(out.message ?? "A clinic coordinator will follow up with context."),
+          badgeText: isCallback ? "Callback" : "Pending",
+          badgeTone: "amber",
+          timeLabel,
+          kind: "pending",
+        });
+      }
+      continue;
+    }
+
+    if (
+      (ev.event_type === "db_verified" || ev.event_type === "reconciled") &&
+      p.db_verified === true &&
+      !coveredDbTurns.has(`${ev.turn_id}-book_appointment`) &&
+      !coveredDbTurns.has(`${ev.turn_id}-reschedule_appointment`) &&
+      !coveredDbTurns.has(`${ev.turn_id}-cancel_appointment`) &&
+      !coveredDbTurns.has(`${ev.turn_id}-get_operation_status`)
+    ) {
+      const op = String(p.operation ?? "update");
+      const bookingId = p.booking_id ? String(p.booking_id) : "";
+      rows.push({
+        key: `db-${ev.id}-${ev.turn_id}`,
+        title: `Action Completed: ${op} verified${bookingId ? ` (${bookingId})` : ""}`,
+        detail: String(p.doctor_name ?? "Confirmed in clinic records."),
+        badgeText: "Completed",
+        badgeTone: "green",
+        timeLabel,
+        kind: "completed",
+      });
+    } else if (ev.event_type === "verification_gate" && p.allowed === false) {
+      rows.push({
+        key: `gate-${ev.id}-${ev.turn_id}`,
+        title: "Safety check paused unconfirmed response",
+        detail: "Waiting for verified clinic record confirmation.",
+        badgeText: "Safety",
+        badgeTone: "amber",
+        timeLabel,
+        kind: "alert",
+      });
+    }
+  }
+
+  return rows.reverse();
+}
+
+function getRescheduledAndTouchedIds(events: CallEventItem[]): {
+  rescheduledIds: Set<string>;
+  touchedIds: Set<string>;
+} {
+  const rescheduledIds = new Set<string>();
+  const touchedIds = new Set<string>();
+
+  for (const ev of events) {
+    let payload: Record<string, unknown> | null = null;
+    if (ev.event_type === "tool_result") {
+      payload = (ev.payload?.output ?? null) as Record<string, unknown> | null;
+    } else if (ev.event_type === "db_verified" || ev.event_type === "reconciled") {
+      payload = ev.payload ?? null;
+    }
+    if (!payload || payload.db_verified !== true) continue;
+    const bid = typeof payload.booking_id === "string" ? payload.booking_id : "";
+    if (!bid) continue;
+    touchedIds.add(bid);
+    if (payload.operation === "reschedule") {
+      rescheduledIds.add(bid);
+    }
+  }
+  return { rescheduledIds, touchedIds };
+}
+
+export function Ledger({
+  connected,
+  agentVoiceState,
+  verifiedPatientId,
+  verifiedPatientName,
+  pendingHandoffCount,
+  events,
+  appointments,
+}: LedgerProps) {
+  const currentStatus = deriveCurrentStatus(connected, agentVoiceState, events, pendingHandoffCount);
+  const actionRows = buildActionResults(events);
+  const { rescheduledIds, touchedIds } = getRescheduledAndTouchedIds(events);
+
+  const visibleAppointments = verifiedPatientId
+    ? appointments.filter((a) => a.patient_id === verifiedPatientId)
+    : appointments;
+
+  const sortedAppointments = [...visibleAppointments].sort((a, b) => {
+    const aTouched = touchedIds.has(a.id) ? 0 : 1;
+    const bTouched = touchedIds.has(b.id) ? 0 : 1;
+    if (aTouched !== bTouched) return aTouched - bTouched;
+    const aCancelled = a.status === "CANCELLED" ? 1 : 0;
+    const bCancelled = b.status === "CANCELLED" ? 1 : 0;
+    return aCancelled - bCancelled;
+  });
 
   return (
-    <section className="card" aria-labelledby="ledger-heading">
-      <div className="card-header">
-        <h2 id="ledger-heading" className="card-title">
-          <Activity size={16} color="#7dd3fc" aria-hidden="true" /> Verified Action Ledger & Telemetry
-        </h2>
-        <span className={`pill ${stateBadgeClass(currentState)}`} aria-live="polite">
-          State: {currentState}
-        </span>
-      </div>
-
-      {/* Headline Metrics */}
-      <div className="metrics-grid">
-        <div className="metric-box">
-          <div className="metric-label">Cost / Resolved Call (Headline)</div>
-          <div className="metric-value" style={{ color: "var(--green)" }}>
-            {costPerResolved !== null && costPerResolved !== undefined ? `$${costPerResolved.toFixed(5)}` : "—"}
-          </div>
-          <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-            {metrics?.resolved_calls ?? 0}/{metrics?.total_calls ?? 0} calls resolved
-          </div>
+    <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
+      {/* Top Card — Status & Actions/Results */}
+      <section className="card" aria-labelledby="status-heading">
+        <div className="card-header">
+          <h2 id="status-heading" className="card-title">
+            <Activity size={16} color="#2dd4bf" aria-hidden="true" /> Status
+          </h2>
+          <span className={`pill ${currentStatus.toneClass}`} aria-live="polite">
+            <Loader
+              size="sm"
+              shape={currentStatus.orbShape}
+              color={currentStatus.orbColor}
+              speed={currentStatus.speed}
+              width={14}
+              height={14}
+            />
+            {currentStatus.badgeText}
+          </span>
         </div>
 
-        <div className="metric-box">
-          <div className="metric-label">P95 Turn Latency (Target ≤ 2000ms)</div>
-          <div
-            className="metric-value"
-            style={{
-              color:
-                p95Display !== null && p95Display !== undefined && p95Display <= 2000
-                  ? "var(--green)"
-                  : "var(--amber)",
-            }}
-          >
-            {p95Display !== null && p95Display !== undefined ? `${p95Display} ms` : "—"}
-          </div>
-          <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-            {clientLatencies.length > 0
-              ? `Client P50 ${p50Display ?? "—"} ms (n=${clientLatencies.length})`
-              : `Pipeline P50 ${p50Display ?? "—"} ms`}
-          </div>
-        </div>
-
-        <div className="metric-box">
-          <div className="metric-label">False Confirmations (Target 0)</div>
-          <div
-            className="metric-value"
-            style={{ color: (metrics?.false_confirmations ?? 0) === 0 ? "var(--green)" : "var(--red)" }}
-          >
-            {metrics?.false_confirmations ?? 0}
-          </div>
-        </div>
-
-        <div className="metric-box">
-          <div className="metric-label">Session Variable Usage</div>
-          <div className="metric-value" style={{ fontSize: 13.5, lineHeight: 1.4 }}>
-            {sessionDetail
-              ? `${sessionDetail.session.llm_input_tokens + sessionDetail.session.llm_output_tokens} tok · ${sessionDetail.session.tts_chars} ch`
-              : "No active call"}
-          </div>
-          {sessionDetail && (
-            <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-              STT: {sessionDetail.session.stt_seconds.toFixed(1)}s · ${sessionDetail.session.total_cost_usd.toFixed(5)}
+        <div className="status-banner" aria-live="polite">
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text)" }}>
+              {currentStatus.title}
             </div>
+            <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 2 }}>
+              {currentStatus.subtitle}
+            </div>
+          </div>
+        </div>
+
+        <div style={{ fontSize: 12, fontWeight: 600, color: "var(--subtle)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+          Actions & Results
+        </div>
+
+        <div className="scroll-box" style={{ maxHeight: 220 }} role="log" aria-live="polite" aria-label="Actions and results feed">
+          {actionRows.length === 0 ? (
+            <div className="event-item" style={{ color: "var(--subtle)" }}>
+              Completed actions, slot searches, and confirmations will appear here in real time.
+            </div>
+          ) : (
+            actionRows.map((row) => (
+              <div
+                key={row.key}
+                className="event-item"
+                style={{
+                  borderColor:
+                    row.kind === "completed"
+                      ? "rgba(74, 222, 128, 0.45)"
+                      : row.kind === "pending"
+                        ? "rgba(56, 189, 248, 0.35)"
+                        : row.kind === "alert"
+                          ? "rgba(251, 191, 36, 0.42)"
+                          : "var(--border)",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                  <strong style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+                    {row.kind === "completed" ? (
+                      <CheckCircle2 size={14} color="#4ade80" aria-hidden="true" />
+                    ) : row.kind === "pending" ? (
+                      <Clock size={14} color="#38bdf8" aria-hidden="true" />
+                    ) : row.kind === "alert" ? (
+                      <ShieldAlert size={14} color="#fbbf24" aria-hidden="true" />
+                    ) : (
+                      <AlertCircle size={14} color="#94a3b8" aria-hidden="true" />
+                    )}
+                    {row.title}
+                  </strong>
+                  <span className={`pill ${row.badgeTone}`} style={{ flexShrink: 0 }}>
+                    {row.badgeText}
+                  </span>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4, fontSize: 12, color: "var(--muted)" }}>
+                  <span>{row.detail}</span>
+                  {row.timeLabel && <span style={{ color: "var(--subtle)", flexShrink: 0 }}>{row.timeLabel}</span>}
+                </div>
+              </div>
+            ))
           )}
         </div>
-      </div>
+      </section>
 
-      {/* Per-Stage Latency Waterfall */}
-      <div className="event-item" style={{ padding: "8px 10px" }} aria-label="Per-stage latency waterfall">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted)" }}>
-            Stage Waterfall (STT → LLM TTFT → MCP/DB → TTS TTFB)
-          </span>
-          {latestLatency?.prompt_cached_tokens ? (
-            <span className="pill green">Cached Prefix: {latestLatency.prompt_cached_tokens} tok</span>
-          ) : null}
+      {/* Bottom Card — Your Appointments */}
+      <section className="card" aria-labelledby="appointments-heading">
+        <div className="card-header">
+          <h2 id="appointments-heading" className="card-title">
+            <Calendar size={16} color="#2dd4bf" aria-hidden="true" /> Your Appointments
+          </h2>
+          {verifiedPatientId ? (
+            <span className="pill green">{verifiedPatientName ?? verifiedPatientId}</span>
+          ) : (
+            <span className="pill">Clinic Schedule</span>
+          )}
         </div>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-          <span className="pill blue">STT: {formatMs(latestLatency?.stt_ms)}</span>
-          <span className="pill blue">EOU: {formatMs(latestLatency?.eou_ms)}</span>
-          <span className="pill blue">LLM TTFT: {formatMs(latestLatency?.llm_ttft_ms)}</span>
-          <span className="pill green">MCP/DB: {formatMs(latestLatency?.mcp_db_ms)}</span>
-          <span className="pill blue">TTS TTFB: {formatMs(latestLatency?.tts_ttfb_ms)}</span>
-          <span className="pill">
-            1st Audio: {formatMs(latestClientAudio ?? latestLatency?.turn_ms)}
-          </span>
-        </div>
-      </div>
 
-      {/* Event Timeline */}
-      <div style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>
-        MCP, DB Verification Gate & Latency Trace
-      </div>
-      <div
-        className="scroll-box"
-        style={{ maxHeight: 210 }}
-        role="log"
-        aria-live="polite"
-        aria-label="Real-time verification and tool ledger"
-      >
-        {proofEvents.length === 0 ? (
-          <div className="event-item" style={{ color: "var(--muted)" }}>
-            Tool calls, KB source citations, and DB verification receipts appear here in real time.
+        {!verifiedPatientId && (
+          <div style={{ fontSize: 12.5, color: "var(--subtle)" }}>
+            Verify your registered phone number and 4-digit PIN on the call to view only your personal appointments.
           </div>
-        ) : (
-          proofEvents
-            .slice()
-            .reverse()
-            .map((ev) => {
-              const isAlert =
-                ev.event_type === "security_denied" ||
-                ev.event_type === "slot_conflict" ||
-                ev.event_type === "timeout_unknown" ||
-                (ev.event_type === "verification_gate" && ev.payload.allowed === false);
-              const isVerified = ev.event_type === "db_verified" || ev.event_type === "reconciled";
+        )}
+
+        <div className="scroll-box" style={{ maxHeight: 240 }} aria-label="Your appointments list">
+          {sortedAppointments.length === 0 ? (
+            <div className="event-item" style={{ color: "var(--subtle)" }}>
+              No appointments found under your profile yet. Ask VeriDesk to book one for you.
+            </div>
+          ) : (
+            sortedAppointments.map((apt) => {
+              const isCancelled = apt.status === "CANCELLED";
+              const isRescheduled = apt.status === "RESCHEDULED" || (!isCancelled && rescheduledIds.has(apt.id));
+              const badgeLabel = isCancelled ? "Cancelled" : isRescheduled ? "Rescheduled" : "Confirmed";
+              const badgeClass = isCancelled ? "red" : isRescheduled ? "blue" : "green";
+              const wasUpdatedNow = touchedIds.has(apt.id);
+
               return (
                 <div
-                  key={ev.id}
+                  key={apt.id}
                   className="event-item"
                   style={{
-                    borderColor: isVerified ? "#86efac" : isAlert ? "#fcd34d" : "var(--border)",
+                    borderColor: wasUpdatedNow ? "rgba(45, 212, 191, 0.55)" : "var(--border)",
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                      {isVerified ? (
-                        <CheckCircle2 size={13} color="#86efac" aria-hidden="true" />
-                      ) : isAlert ? (
-                        <ShieldAlert size={13} color="#fcd34d" aria-hidden="true" />
-                      ) : ev.event_type === "latency" ? (
-                        <Clock size={13} color="#7dd3fc" aria-hidden="true" />
-                      ) : (
-                        <FileCheck2 size={13} color="#b6c4d8" aria-hidden="true" />
-                      )}
-                      {ev.event_type}
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <strong style={{ fontSize: 13.5, color: "var(--text)" }}>
+                      {apt.doctor_name}
                     </strong>
-                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>{ev.ts_iso.slice(11, 19)}</span>
+                    <span className={`pill ${badgeClass}`}>{badgeLabel}</span>
                   </div>
-                  <pre style={{ margin: "4px 0 0", whiteSpace: "pre-wrap", color: "#e2e8f0" }}>
-                    {JSON.stringify(ev.payload)}
-                  </pre>
+
+                  <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 4 }}>
+                    {apt.date_label} · {apt.time_label}
+                    {apt.service_type ? ` · ${apt.service_type}` : ""}
+                  </div>
+
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 6, fontSize: 12, color: "var(--subtle)" }}>
+                    <span>
+                      Ref: <code>{apt.id}</code>
+                      {!verifiedPatientId && apt.patient_name ? ` · ${apt.patient_name}` : ""}
+                    </span>
+                    {wasUpdatedNow && <span style={{ color: "#5eead4", fontWeight: 600 }}>Updated live</span>}
+                  </div>
                 </div>
               );
             })
-        )}
-      </div>
-
-      {/* Live SQLite Appointments */}
-      <div style={{ fontSize: 12, fontWeight: 600, color: "var(--muted)" }}>
-        SQLite WAL Ground Truth (Active Bookings)
-      </div>
-      <div className="scroll-box" style={{ maxHeight: 145 }} aria-label="SQLite bookings snapshot">
-        {(overview?.appointments ?? []).map((apt) => (
-          <div key={apt.id} className="event-item" style={{ padding: "7px 10px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
-              <strong>
-                {apt.id} · {apt.patient_name ?? apt.patient_id}
-              </strong>
-              <span className={`pill ${apt.status === "BOOKED" ? "green" : "red"}`}>{apt.status}</span>
-            </div>
-            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-              {apt.doctor_name} ({apt.service_type}) · {apt.date_label} {apt.time_label}
-            </div>
-          </div>
-        ))}
-      </div>
-    </section>
+          )}
+        </div>
+      </section>
+    </div>
   );
 }

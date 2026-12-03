@@ -1,125 +1,83 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BarVisualizer,
-  VoiceAssistantControlBar,
   useMaybeRoomContext,
+  useTrackToggle,
   useTranscriptions,
   useVoiceAssistant,
 } from "@livekit/components-react";
-import { RoomEvent } from "livekit-client";
-import { Copy, Check, Mic, MicOff, PhoneCall, PhoneOff, Send, UserCheck, UserX } from "lucide-react";
+import { RoomEvent, Track } from "livekit-client";
+import { Mic, MicOff, Phone, PhoneOff, Send, ShieldCheck } from "lucide-react";
 import type { CallEventItem } from "../App.tsx";
+import { ThinkingPill } from "./ui/thinking-pill.tsx";
 
 interface CallerProps {
   connected: boolean;
   roomName: string | null;
   verifiedPatientId: string | null;
+  verifiedPatientName?: string | null;
   callError: string | null;
   onStartCall: () => void;
   onEndCall: () => void;
   onLatencySample: (ms: number) => void;
   onDataEvent: (ev: CallEventItem) => void;
+  onAgentStateChange?: (state: string) => void;
   polledEvents: CallEventItem[];
 }
 
-const SYNTHETIC_CALLERS = [
+export const SYNTHETIC_CALLERS = [
   { id: "PAT-101", name: "Aarav Kulkarni", phone: "9820111222", pin: "1234", note: "Has APT-1001" },
   { id: "PAT-102", name: "Sneha Patil", phone: "9820333444", pin: "5678", note: "Has APT-1002" },
-  { id: "PAT-103", name: "Vikram Joshi", phone: "9820555666", pin: "9999", note: "Clean slate" },
+  { id: "PAT-103", name: "Vikram Joshi", phone: "9820555666", pin: "9999", note: "No active booking" },
 ];
 
-function SyntheticCallerStrip() {
-  const [selectedId, setSelectedId] = useState("PAT-101");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const selected = SYNTHETIC_CALLERS.find((c) => c.id === selectedId) ?? SYNTHETIC_CALLERS[0];
+const COOL_PALETTE = ["#0b5f8a", "#139fb8", "#2f7cf2", "#5a4cf0", "#3b1fa8"];
+const WARM_PALETTE = ["#b8401a", "#d9792a", "#e0a640", "#d2507a", "#8a1f6e"];
+const AMBER_PALETTE = ["#78350f", "#b45309", "#d97706", "#f59e0b", "#fbbf24", "#d97706"];
 
-  const selectAndCopy = async (caller: (typeof SYNTHETIC_CALLERS)[number]) => {
-    setSelectedId(caller.id);
-    try {
-      await navigator.clipboard.writeText(`My phone is ${caller.phone} and PIN is ${caller.pin}`);
-      setCopiedId(caller.id);
-      setTimeout(() => setCopiedId((prev) => (prev === caller.id ? null : prev)), 1600);
-    } catch {
-      // Clipboard unavailable in insecure contexts
-    }
-  };
-
-  return (
-    <div className="event-item" style={{ fontSize: 12 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        <strong>Ready-to-Call Synthetic Reference</strong>
-        <span style={{ color: "var(--muted)", fontSize: 11 }}>Click chip to select & copy</span>
-      </div>
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-        {SYNTHETIC_CALLERS.map((c) => (
-          <button
-            key={c.id}
-            type="button"
-            className={`chip-btn ${selectedId === c.id ? "active" : ""}`}
-            aria-label={`Select synthetic caller ${c.name}, ${c.id}, PIN ${c.pin}`}
-            onClick={() => selectAndCopy(c)}
-          >
-            {copiedId === c.id ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-            {c.id} · PIN: {c.pin}
-          </button>
-        ))}
-      </div>
-      <div style={{ marginTop: 6, color: "var(--muted)" }} aria-live="polite">
-        Active Demo Identity: <strong style={{ color: "var(--text)" }}>{selected.name}</strong> · Phone{" "}
-        <code>{selected.phone}</code> · PIN <code>{selected.pin}</code> ({selected.note})
-        {copiedId === selected.id && <span style={{ color: "var(--green)", marginLeft: 6 }}>Copied!</span>}
-      </div>
-    </div>
-  );
+interface PillViewState {
+  label: string;
+  colors?: string[];
+  speed: number;
+  active: boolean;
+  dots: boolean;
+  shimmer: boolean;
+  ariaLabel: string;
 }
 
-export function Caller(props: CallerProps) {
-  if (!props.connected) {
-    return (
-      <section className="card" aria-labelledby="caller-heading">
-        <div className="card-header">
-          <h2 id="caller-heading" className="card-title">
-            <MicOff size={16} color="#b6c4d8" aria-hidden="true" /> Caller WebRTC Console
-          </h2>
-          <span className="pill green">Ready</span>
-        </div>
-
-        <div style={{ color: "var(--muted)", fontSize: 13, lineHeight: 1.55 }}>
-          Connect via browser WebRTC to talk with <strong style={{ color: "var(--text)" }}>VeriDesk (Apex Care Clinic)</strong>.
-          Use headphones so speaker output does not falsely trigger barge-in.
-        </div>
-
-        <SyntheticCallerStrip />
-
-        {props.callError && (
-          <div className="event-item" role="alert" style={{ borderColor: "#fca5a5", color: "#fecaca" }}>
-            {props.callError}
-          </div>
-        )}
-
-        <button
-          type="button"
-          className="btn primary"
-          onClick={props.onStartCall}
-          style={{ marginTop: "auto" }}
-          aria-label="Start Live Voice Call"
-        >
-          <PhoneCall size={15} aria-hidden="true" /> Start Live Voice Call
-        </button>
-      </section>
-    );
-  }
-
-  return <ConnectedCaller {...props} />;
+interface TranscriptEntry {
+  key: string;
+  speaker: "caller" | "agent";
+  text: string;
+  timestampMs: number;
+  timeLabel: string;
+  isFinal: boolean;
 }
 
-function deriveLiveStatus(
+function normalizeTranscriptText(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9\u0900-\u097f]+/g, " ").trim();
+}
+
+function formatTimeLabel(ms: number): string {
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  return d.toTimeString().slice(0, 8);
+}
+
+function parseIsoMs(tsIso: string): number {
+  const parsed = Date.parse(tsIso);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+function derivePillState(
   agentState: string,
   events: CallEventItem[],
-): { label: string; tone: "green" | "amber" | "blue" | "" } {
+  hasAudioTrack: boolean,
+): PillViewState {
   const maxTurnId = events.reduce((max, ev) => (ev.turn_id > max ? ev.turn_id : max), -1);
   const turnEvents = maxTurnId >= 0 ? events.filter((ev) => ev.turn_id === maxTurnId) : [];
 
+  // HARD RULE: Never show "Done" unless current turn has a db_verified === true receipt.
   const hasTurnDbReceipt = turnEvents.some((ev) => {
     if (ev.event_type === "tool_result") {
       const toolName = String(ev.payload?.tool ?? "");
@@ -142,8 +100,43 @@ function deriveLiveStatus(
     );
   });
 
+  if (
+    agentState === "connecting" ||
+    agentState === "initializing" ||
+    (!hasAudioTrack && agentState !== "listening" && agentState !== "thinking" && agentState !== "speaking")
+  ) {
+    return {
+      label: "Connecting",
+      colors: COOL_PALETTE,
+      speed: 1.0,
+      active: true,
+      dots: true,
+      shimmer: true,
+      ariaLabel: "Connecting voice call",
+    };
+  }
+
+  if (agentState === "listening") {
+    return {
+      label: "Listening",
+      colors: COOL_PALETTE,
+      speed: 1.0,
+      active: true,
+      dots: true,
+      shimmer: true,
+      ariaLabel: "VeriDesk is listening",
+    };
+  }
+
   if (hasTurnDbReceipt) {
-    return { label: "Booking verified", tone: "green" };
+    return {
+      label: "Done",
+      speed: 1.0,
+      active: false,
+      dots: false,
+      shimmer: false,
+      ariaLabel: "Done — verified in clinic records",
+    };
   }
 
   const stateChanges = turnEvents.filter((ev) => ev.event_type === "state_change");
@@ -158,78 +151,241 @@ function deriveLiveStatus(
     latestToolOutput.error === "TIMEOUT_UNKNOWN" ||
     latestEvent?.event_type === "timeout_unknown"
   ) {
-    return { label: "Verifying transaction status...", tone: "amber" };
+    return {
+      label: "Verifying",
+      colors: AMBER_PALETTE,
+      speed: 1.2,
+      active: true,
+      dots: true,
+      shimmer: true,
+      ariaLabel: "Verifying saved status",
+    };
   }
 
   if (agentState === "thinking") {
     const toolName = String(latestToolEv?.payload?.tool ?? "");
     if (toolName === "list_available_slots") {
-      return { label: "Checking available slots...", tone: "blue" };
+      return {
+        label: "Searching slots",
+        colors: COOL_PALETTE,
+        speed: 1.5,
+        active: true,
+        dots: true,
+        shimmer: true,
+        ariaLabel: "Searching available slots",
+      };
     }
     if (toolName === "search_business_facts") {
-      return { label: "Checking clinic info...", tone: "blue" };
+      return {
+        label: "Checking info",
+        colors: COOL_PALETTE,
+        speed: 1.0,
+        active: true,
+        dots: true,
+        shimmer: true,
+        ariaLabel: "Checking clinic information",
+      };
     }
-    if (
-      toolName === "book_appointment" ||
-      toolName === "reschedule_appointment" ||
-      toolName === "cancel_appointment"
-    ) {
-      return { label: "Confirming with clinic database...", tone: "amber" };
+    if (toolName === "book_appointment") {
+      return {
+        label: "Booking appointment",
+        colors: WARM_PALETTE,
+        speed: 0.9,
+        active: true,
+        dots: true,
+        shimmer: true,
+        ariaLabel: "Booking appointment",
+      };
+    }
+    if (toolName === "reschedule_appointment") {
+      return {
+        label: "Updating",
+        colors: WARM_PALETTE,
+        speed: 0.9,
+        active: true,
+        dots: true,
+        shimmer: true,
+        ariaLabel: "Updating booking",
+      };
+    }
+    if (toolName === "cancel_appointment") {
+      return {
+        label: "Cancelling",
+        colors: WARM_PALETTE,
+        speed: 0.9,
+        active: true,
+        dots: true,
+        shimmer: true,
+        ariaLabel: "Cancelling appointment",
+      };
     }
     if (toolName === "get_operation_status") {
-      return { label: "Verifying transaction status...", tone: "amber" };
+      return {
+        label: "Verifying",
+        colors: AMBER_PALETTE,
+        speed: 1.2,
+        active: true,
+        dots: true,
+        shimmer: true,
+        ariaLabel: "Verifying booking status",
+      };
     }
-    return { label: "Understanding your request...", tone: "amber" };
+    return {
+      label: "Thinking",
+      speed: 1.0,
+      active: true,
+      dots: true,
+      shimmer: true,
+      ariaLabel: "Thinking",
+    };
   }
 
-  if (agentState === "listening") {
-    return { label: "VeriDesk is listening...", tone: "blue" };
+  return {
+    label: "Speaking",
+    speed: 1.0,
+    active: true,
+    dots: false,
+    shimmer: true,
+    ariaLabel: "VeriDesk is speaking",
+  };
+}
+
+export function Caller(props: CallerProps) {
+  const [isMobile, setIsMobile] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 768 : false));
+
+  useEffect(() => {
+    const onResize = () => setIsMobile(window.innerWidth < 768);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  if (!props.connected) {
+    return (
+      <>
+        <section className="card voice-stage-card" aria-labelledby="caller-heading">
+          <div className="card-header voice-stage-header">
+            <div style={{ minWidth: 0, flex: "1 1 115px" }}>
+              <h2 id="caller-heading" className="card-title">
+                Apex Care Clinic
+              </h2>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                Appointments & Clinic Help
+              </div>
+            </div>
+
+            <div style={{ marginLeft: "auto", flexShrink: 0 }}>
+              <ThinkingPill
+                width={isMobile ? 180 : 210}
+                height={isMobile ? 40 : 38}
+                label="Ready"
+                active={false}
+                dots={false}
+                shimmer={false}
+                aria-label="VeriDesk ready"
+              />
+            </div>
+          </div>
+
+          <div className="call-control-strip desktop-only-control">
+            <div style={{ fontSize: 13, color: "var(--muted)", flex: "1 1 200px" }}>
+              Tap to speak naturally about bookings, rescheduling, cancellations, or clinic info.
+            </div>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={props.onStartCall}
+              aria-label="Start Voice Call"
+            >
+              <Phone size={14} aria-hidden="true" /> Start Voice Call
+            </button>
+          </div>
+
+          {props.callError && (
+            <div
+              className="event-item"
+              role="alert"
+              style={{
+                borderColor: "rgba(248, 113, 113, 0.55)",
+                background: "rgba(127, 29, 29, 0.45)",
+                color: "#fecaca",
+              }}
+            >
+              {props.callError}
+            </div>
+          )}
+
+          <div className="transcript-box" aria-label="Conversation transcript preview">
+            <div
+              style={{
+                margin: "auto",
+                textAlign: "center",
+                maxWidth: 340,
+                color: "var(--subtle)",
+                fontSize: 13.5,
+                lineHeight: 1.55,
+                padding: 16,
+              }}
+            >
+              Your live conversation transcript will appear here once your call starts.
+            </div>
+          </div>
+        </section>
+
+        {/* Thumb-friendly sticky mobile bottom bar (outside backdrop-filter card for native fixed pinning) */}
+        <div className="mobile-call-dock" role="region" aria-label="Mobile call controls">
+          <button
+            type="button"
+            className="btn primary mobile-dock-primary"
+            onClick={props.onStartCall}
+            aria-label="Start Voice Call"
+          >
+            <Phone size={16} aria-hidden="true" /> Start Voice Call
+          </button>
+        </div>
+      </>
+    );
   }
 
-  if (agentState === "speaking") {
-    return { label: "VeriDesk is responding...", tone: "blue" };
-  }
-
-  return { label: "Connected — ready when you speak...", tone: "" };
+  return <ConnectedCaller {...props} isMobile={isMobile} />;
 }
 
 function ConnectedCaller({
-  roomName,
   verifiedPatientId,
+  verifiedPatientName,
   onEndCall,
   onLatencySample,
   onDataEvent,
+  onAgentStateChange,
   polledEvents,
-}: CallerProps) {
+  isMobile,
+}: CallerProps & { isMobile: boolean }) {
   const room = useMaybeRoomContext();
   const { state, audioTrack } = useVoiceAssistant();
   const transcriptions = useTranscriptions();
+  const micToggle = useTrackToggle({ source: Track.Source.Microphone });
   const [textInput, setTextInput] = useState("");
-  const [bargeInFlash, setBargeInFlash] = useState(false);
-  const [lastFirstAudioMs, setLastFirstAudioMs] = useState<number | null>(null);
+  const [localTyped, setLocalTyped] = useState<Array<{ key: string; text: string; timestampMs: number }>>([]);
 
+  const transcriptBoxRef = useRef<HTMLDivElement>(null);
+  const segTimestampsRef = useRef<Map<string, number>>(new Map());
   const prevStateRef = useRef<string>(state);
   const turnEndAtRef = useRef<number | null>(null);
+  const prevEntriesLenRef = useRef<number>(0);
 
   useEffect(() => {
+    onAgentStateChange?.(state);
     const prev = prevStateRef.current;
     if (prev === "listening" && state === "thinking") {
       turnEndAtRef.current = performance.now();
     } else if (prev === "thinking" && state === "speaking" && turnEndAtRef.current !== null) {
       const elapsed = Math.round(performance.now() - turnEndAtRef.current);
       if (elapsed > 20 && elapsed < 30000) {
-        setLastFirstAudioMs(elapsed);
         onLatencySample(elapsed);
       }
       turnEndAtRef.current = null;
-    } else if (prev === "speaking" && state === "listening") {
-      setBargeInFlash(true);
-      const t = setTimeout(() => setBargeInFlash(false), 1800);
-      prevStateRef.current = state;
-      return () => clearTimeout(t);
     }
     prevStateRef.current = state;
-  }, [state, onLatencySample]);
+  }, [state, onLatencySample, onAgentStateChange]);
 
   useEffect(() => {
     if (!room) return;
@@ -252,154 +408,293 @@ function ConnectedCaller({
     e.preventDefault();
     const trimmed = textInput.trim();
     if (!trimmed || !room) return;
+    const now = Date.now();
+    setLocalTyped((prev) => [...prev, { key: `local-${now}-${prev.length}`, text: trimmed, timestampMs: now }]);
     turnEndAtRef.current = performance.now();
-    await room.localParticipant.sendText(trimmed, { topic: "lk.chat" });
     setTextInput("");
+    try {
+      await room.localParticipant.sendText(trimmed, { topic: "lk.chat" });
+    } catch {
+      // Ignore send errors if room is disconnecting
+    }
   };
 
-  const stateColor =
-    state === "speaking" ? "green" : state === "thinking" ? "amber" : state === "listening" ? "blue" : "";
+  // Merge LiveKit interim/final voice streams, local typed turns, and backend transcript events without duplicates.
+  const transcriptEntries = useMemo<TranscriptEntry[]>(() => {
+    const streamMap = new Map<string, TranscriptEntry>();
 
-  const liveStatus = deriveLiveStatus(state, polledEvents);
-  const statusBorder =
-    liveStatus.tone === "green" ? "#86efac" : liveStatus.tone === "amber" ? "#fcd34d" : "#7dd3fc";
-  const statusText =
-    liveStatus.tone === "green" ? "#bbf7d0" : liveStatus.tone === "amber" ? "#fde68a" : "#bae6fd";
+    for (const seg of transcriptions) {
+      const text = seg.text.trim();
+      if (!text) continue;
+      const attrs = seg.streamInfo.attributes ?? {};
+      const segKey = attrs["lk.segment_id"] || seg.streamInfo.id;
+      const isAgent =
+        seg.participantInfo.identity.includes("agent") || seg.participantInfo.identity.includes("concierge");
+      const speaker: "caller" | "agent" = isAgent ? "agent" : "caller";
+      const isFinal = attrs["lk.transcription_final"] !== "false";
 
-  const transcriptEvents = polledEvents.filter((ev) => ev.event_type === "transcript");
+      const existing = streamMap.get(segKey);
+      let ts = existing?.timestampMs ?? segTimestampsRef.current.get(segKey);
+      if (ts === undefined) {
+        ts = seg.streamInfo.timestamp || Date.now();
+        segTimestampsRef.current.set(segKey, ts);
+      }
+
+      streamMap.set(segKey, {
+        key: `stream-${segKey}`,
+        speaker,
+        text,
+        timestampMs: ts,
+        timeLabel: formatTimeLabel(ts),
+        isFinal,
+      });
+    }
+
+    const merged: TranscriptEntry[] = Array.from(streamMap.values());
+    const consumedIndices = new Set<number>();
+
+    const hasStreamMatch = (speaker: "caller" | "agent", normText: string) => {
+      for (let i = 0; i < merged.length; i++) {
+        if (consumedIndices.has(i) || merged[i].speaker !== speaker) continue;
+        const candidateNorm = normalizeTranscriptText(merged[i].text);
+        if (!candidateNorm || !normText) continue;
+        if (
+          candidateNorm === normText ||
+          (candidateNorm.length >= 6 && normText.includes(candidateNorm)) ||
+          (normText.length >= 6 && candidateNorm.includes(normText))
+        ) {
+          consumedIndices.add(i);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const eventTranscripts = polledEvents.filter((ev) => ev.event_type === "transcript");
+    const matchedLocalNorms: string[] = [];
+
+    for (const ev of eventTranscripts) {
+      const text = String(ev.payload?.text ?? "").trim();
+      if (!text) continue;
+      const speaker: "caller" | "agent" = ev.payload?.role === "assistant" ? "agent" : "caller";
+      const normText = normalizeTranscriptText(text);
+
+      if (speaker === "caller") {
+        matchedLocalNorms.push(normText);
+      }
+
+      if (hasStreamMatch(speaker, normText)) {
+        continue;
+      }
+
+      const ts = parseIsoMs(ev.ts_iso);
+      merged.push({
+        key: `ev-${ev.id}-${ev.turn_id}-${speaker}`,
+        speaker,
+        text,
+        timestampMs: ts,
+        timeLabel: ev.ts_iso?.slice(11, 19) || formatTimeLabel(ts),
+        isFinal: true,
+      });
+    }
+
+    // Show immediately typed local text messages until persisted event arrives.
+    const unusedLocalNorms = [...matchedLocalNorms];
+    for (const typed of localTyped) {
+      const normTyped = normalizeTranscriptText(typed.text);
+      const matchIdx = unusedLocalNorms.indexOf(normTyped);
+      if (matchIdx !== -1) {
+        unusedLocalNorms.splice(matchIdx, 1);
+        continue;
+      }
+      merged.push({
+        key: typed.key,
+        speaker: "caller",
+        text: typed.text,
+        timestampMs: typed.timestampMs,
+        timeLabel: formatTimeLabel(typed.timestampMs),
+        isFinal: true,
+      });
+    }
+
+    return merged.sort((a, b) => a.timestampMs - b.timestampMs);
+  }, [transcriptions, polledEvents, localTyped]);
+
+  // Smooth auto-scroll to newest turn when user is near the bottom or new lines arrive.
+  useEffect(() => {
+    const box = transcriptBoxRef.current;
+    if (!box) return;
+    const addedNew = transcriptEntries.length > prevEntriesLenRef.current;
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+    if (addedNew || nearBottom) {
+      box.scrollTop = box.scrollHeight;
+    }
+    prevEntriesLenRef.current = transcriptEntries.length;
+  }, [transcriptEntries]);
+
+  const pillState = derivePillState(state, polledEvents, Boolean(audioTrack));
+  const micEnabled = micToggle.enabled;
 
   return (
-    <section className="card" aria-labelledby="caller-heading">
-      <div className="card-header">
-        <h2 id="caller-heading" className="card-title">
-          <Mic size={16} color="#86efac" aria-hidden="true" /> Live Call · {roomName}
-        </h2>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          <span className={`pill ${stateColor}`}>Agent: {state}</span>
-          {lastFirstAudioMs !== null && <span className="pill blue">First Audio: {lastFirstAudioMs} ms</span>}
-          {bargeInFlash && <span className="pill amber">Barge-In Detected</span>}
-          {verifiedPatientId ? (
-            <span className="pill green">
-              <UserCheck size={11} aria-hidden="true" /> Verified ({verifiedPatientId})
-            </span>
+    <>
+      <section className="card voice-stage-card" aria-labelledby="caller-heading">
+        {/* Minimalistic Header: Title on Left, Compact ThinkingPill on Top-Right */}
+        <div className="card-header voice-stage-header">
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: "1 1 115px" }}>
+            <h2 id="caller-heading" className="card-title">
+              Apex Care Clinic
+            </h2>
+            {verifiedPatientId ? (
+              <span className="pill green" style={{ alignSelf: "flex-start" }}>
+                <ShieldCheck size={12} aria-hidden="true" />
+                {verifiedPatientName ?? verifiedPatientId}
+              </span>
+            ) : (
+              <span style={{ fontSize: 12, color: "var(--subtle)" }}>
+                Live voice call active
+              </span>
+            )}
+          </div>
+
+          <div style={{ marginLeft: "auto", flexShrink: 0 }}>
+            <ThinkingPill
+              width={isMobile ? 180 : 210}
+              height={isMobile ? 40 : 38}
+              label={pillState.label}
+              colors={pillState.colors}
+              speed={pillState.speed}
+              active={pillState.active}
+              dots={pillState.dots}
+              shimmer={pillState.shimmer}
+              aria-label={pillState.ariaLabel}
+            />
+          </div>
+        </div>
+
+        {/* Desktop inline control strip */}
+        <div className="call-control-strip desktop-only-control">
+          <div className="call-wave-box" aria-label="Voice wave display">
+            {audioTrack ? (
+              <BarVisualizer state={state} barCount={11} trackRef={audioTrack} style={{ height: 28, width: "100%" }} />
+            ) : (
+              <span style={{ color: "var(--subtle)", fontSize: 12.5 }}>Connecting clinic voice assistant…</span>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              className="btn subtle"
+              onClick={() => void micToggle.toggle()}
+              disabled={micToggle.pending}
+              aria-pressed={!micEnabled}
+              aria-label={micEnabled ? "Mute microphone" : "Unmute microphone"}
+            >
+              {micEnabled ? <Mic size={14} color="#2dd4bf" aria-hidden="true" /> : <MicOff size={14} color="#f87171" aria-hidden="true" />}
+              {micEnabled ? "Mute" : "Muted"}
+            </button>
+
+            <button type="button" className="btn danger" onClick={onEndCall} aria-label="End Call">
+              <PhoneOff size={14} aria-hidden="true" /> End Call
+            </button>
+          </div>
+        </div>
+
+        {/* Primary Live Conversation Transcript */}
+        <div
+          ref={transcriptBoxRef}
+          className="transcript-box"
+          role="log"
+          aria-live="polite"
+          aria-label="Live conversation transcript"
+        >
+          {transcriptEntries.length === 0 ? (
+            <div
+              style={{
+                margin: "auto",
+                textAlign: "center",
+                maxWidth: 320,
+                color: "var(--subtle)",
+                fontSize: 13.5,
+                lineHeight: 1.5,
+              }}
+            >
+              Listening… say hello or ask to book, reschedule, cancel, or check clinic hours.
+            </div>
           ) : (
-            <span className="pill">
-              <UserX size={11} aria-hidden="true" /> Unverified
-            </span>
+            transcriptEntries.map((entry) => (
+              <div
+                key={entry.key}
+                className={`transcript-bubble ${entry.speaker === "caller" ? "caller" : "agent"}`}
+                style={{ opacity: entry.isFinal ? 1 : 0.85 }}
+              >
+                <div className="transcript-meta">
+                  <strong style={{ color: entry.speaker === "agent" ? "#5eead4" : "#7dd3fc" }}>
+                    {entry.speaker === "agent" ? "VeriDesk" : "You"}
+                  </strong>
+                  <span style={{ color: "var(--subtle)" }}>
+                    {!entry.isFinal ? "Live… · " : ""}
+                    {entry.timeLabel}
+                  </span>
+                </div>
+                <div>{entry.text}</div>
+              </div>
+            ))
           )}
         </div>
-      </div>
 
-      <div
-        className="event-item"
-        aria-live="polite"
-        aria-label="Current turn status"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          borderColor: statusBorder,
-          background: "#0f172a",
-          color: "#f8fafc",
-          fontWeight: 600,
-        }}
-      >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-          <span
-            aria-hidden="true"
-            style={{
-              width: 9,
-              height: 9,
-              borderRadius: "999px",
-              background: statusBorder,
-              display: "inline-block",
-              flexShrink: 0,
-            }}
+        <form onSubmit={sendTextTurn} style={{ display: "flex", gap: 8, minWidth: 0 }}>
+          <input
+            className="input"
+            style={{ flex: 1, minWidth: 0 }}
+            aria-label="Type a message instead of speaking"
+            placeholder="Type a message instead..."
+            value={textInput}
+            onChange={(e) => setTextInput(e.target.value)}
           />
-          <span style={{ color: statusText }}>{liveStatus.label}</span>
-        </span>
-      </div>
+          <button
+            className="btn primary"
+            type="submit"
+            disabled={!textInput.trim()}
+            aria-label="Send message"
+            style={{ minHeight: 44, flexShrink: 0 }}
+          >
+            <Send size={14} aria-hidden="true" /> Send
+          </button>
+        </form>
+      </section>
 
-      <SyntheticCallerStrip />
+      {/* Thumb-friendly sticky mobile bottom bar while in call (outside backdrop-filter card) */}
+      <div className="mobile-call-dock" role="region" aria-label="Mobile active call controls">
+        <div className="mobile-dock-wave" aria-hidden="true">
+          {audioTrack ? (
+            <BarVisualizer state={state} barCount={7} trackRef={audioTrack} style={{ height: 24, width: "100%" }} />
+          ) : (
+            <span style={{ fontSize: 12, color: "var(--subtle)" }}>Connecting…</span>
+          )}
+        </div>
 
-      <div
-        style={{
-          background: "#0b0f17",
-          border: "1px solid var(--border)",
-          borderRadius: 10,
-          padding: 12,
-          height: 76,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-        aria-label="Agent audio waveform"
-      >
-        {audioTrack ? (
-          <BarVisualizer state={state} barCount={15} trackRef={audioTrack} style={{ height: 50, width: "100%" }} />
-        ) : (
-          <span style={{ color: "var(--muted)", fontSize: 12 }}>Waiting for agent audio stream...</span>
-        )}
-      </div>
-
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <VoiceAssistantControlBar controls={{ leave: false }} />
-        <button type="button" className="btn danger" onClick={onEndCall} aria-label="End live voice call">
-          <PhoneOff size={14} aria-hidden="true" /> End Call
-        </button>
-      </div>
-
-      <div
-        className="scroll-box"
-        role="log"
-        aria-live="polite"
-        aria-label="Live conversation transcript"
-      >
-        {transcriptions.length > 0
-          ? transcriptions.map((t, idx) => {
-              const isAgent = t.participantInfo.identity.includes("agent") || t.participantInfo.identity.includes("concierge");
-              return (
-                <div
-                  key={`${t.streamInfo.id}-${idx}`}
-                  className="event-item"
-                  style={{ borderColor: isAgent ? "var(--border)" : "#38bdf8" }}
-                >
-                  <strong style={{ color: isAgent ? "#7dd3fc" : "#86efac" }}>
-                    {isAgent ? "VeriDesk" : "Caller"}:
-                  </strong>{" "}
-                  {t.text}
-                </div>
-              );
-            })
-          : transcriptEvents.map((ev) => (
-              <div key={ev.id} className="event-item">
-                <strong style={{ color: ev.payload.role === "assistant" ? "#7dd3fc" : "#86efac" }}>
-                  {ev.payload.role === "assistant" ? "VeriDesk" : "Caller"}:
-                </strong>{" "}
-                {String(ev.payload.text ?? "")}
-              </div>
-            ))}
-      </div>
-
-      <form onSubmit={sendTextTurn} style={{ display: "flex", gap: 8 }}>
-        <input
-          className="input"
-          style={{ flex: 1 }}
-          aria-label="Optional quiet-room text message"
-          placeholder="Optional quiet-room text message (uses same pipeline)..."
-          value={textInput}
-          onChange={(e) => setTextInput(e.target.value)}
-        />
         <button
-          className="btn primary"
-          type="submit"
-          disabled={!textInput.trim()}
-          aria-label="Send text message"
+          type="button"
+          className="btn subtle mobile-dock-btn"
+          onClick={() => void micToggle.toggle()}
+          disabled={micToggle.pending}
+          aria-pressed={!micEnabled}
+          aria-label={micEnabled ? "Mute microphone" : "Unmute microphone"}
         >
-          <Send size={14} aria-hidden="true" /> Send
+          {micEnabled ? <Mic size={16} color="#2dd4bf" aria-hidden="true" /> : <MicOff size={16} color="#f87171" aria-hidden="true" />}
+          {micEnabled ? "Mute" : "Muted"}
         </button>
-      </form>
-    </section>
+
+        <button
+          type="button"
+          className="btn danger mobile-dock-btn"
+          onClick={onEndCall}
+          aria-label="End Call"
+        >
+          <PhoneOff size={16} aria-hidden="true" /> End Call
+        </button>
+      </div>
+    </>
   );
 }
