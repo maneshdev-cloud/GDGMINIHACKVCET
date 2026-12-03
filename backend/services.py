@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from backend.db import immediate_tx, log_call_event, now_ist_iso, seed_demo_session
+from backend.db import immediate_tx, log_call_event, now_ist_iso, seed_demo_session, verify_pin
 from backend.nlu import (
     KB_SYNONYMS,
     STOPWORDS,
@@ -126,7 +126,7 @@ class ClinicService:
             (norm_phone,),
         ).fetchone()
 
-        if not patient or patient["pin"] != clean_pin:
+        if not patient or not verify_pin(patient["pin"], clean_pin):
             log_call_event(
                 self.conn,
                 session_token,

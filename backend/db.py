@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -16,6 +18,38 @@ try:
     IST = ZoneInfo("Asia/Kolkata")
 except ZoneInfoNotFoundError:
     IST = timezone(timedelta(hours=5, minutes=30), name="IST")
+
+
+_PIN_PBKDF2_ITERATIONS = 100_000
+
+
+def hash_pin(pin: str) -> str:
+    """Hash a caller PIN using PBKDF2-SHA256 with a random 16-byte salt."""
+    clean = str(pin or "")
+    if clean.startswith("pbkdf2_sha256$"):
+        return clean
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", clean.encode("utf-8"), salt, _PIN_PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${_PIN_PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+
+def verify_pin(stored_pin: str, candidate_pin: str) -> bool:
+    """Verify a candidate PIN against a PBKDF2-SHA256 digest (with legacy plaintext fallback)."""
+    stored = str(stored_pin or "")
+    candidate = str(candidate_pin or "")
+    if stored.startswith("pbkdf2_sha256$"):
+        parts = stored.split("$", 3)
+        if len(parts) != 4:
+            return False
+        _, iter_s, salt_hex, expected_hex = parts
+        try:
+            iterations = int(iter_s)
+            salt = bytes.fromhex(salt_hex)
+        except ValueError:
+            return False
+        computed = hashlib.pbkdf2_hmac("sha256", candidate.encode("utf-8"), salt, iterations).hex()
+        return hmac.compare_digest(computed, expected_hex)
+    return hmac.compare_digest(stored, candidate)
 
 
 def now_ist_iso() -> str:
@@ -365,7 +399,10 @@ def init_db(db_path: str | None = None, reset: bool = False) -> sqlite3.Connecti
     existing_patients = conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
     if existing_patients == 0:
         profile = get_clinic_profile()
-        patients = [tuple(p) for p in profile.get("patients", SEED_PATIENTS)]
+        patients = [
+            (p[0], p[1], p[2], hash_pin(p[3]), p[4])
+            for p in profile.get("patients", SEED_PATIENTS)
+        ]
         doctors = [tuple(d) for d in profile.get("doctors", SEED_DOCTORS)]
         kb_facts = [tuple(f) for f in profile.get("kb_facts", SEED_KB_FACTS)]
         with immediate_tx(conn):
@@ -411,6 +448,17 @@ def init_db(db_path: str | None = None, reset: bool = False) -> sqlite3.Connecti
                 "INSERT INTO config_versions (version_id, active, prompt_addendum, note, created_at) VALUES ('v1', 1, '', 'Initial clinic desk policy v1', ?)",
                 (now,),
             )
+    else:
+        legacy_rows = conn.execute(
+            "SELECT id, pin FROM patients WHERE pin NOT LIKE 'pbkdf2_sha256$%'"
+        ).fetchall()
+        if legacy_rows:
+            with immediate_tx(conn):
+                for row in legacy_rows:
+                    conn.execute(
+                        "UPDATE patients SET pin = ? WHERE id = ?",
+                        (hash_pin(row["pin"]), row["id"]),
+                    )
 
     return conn
 

@@ -232,16 +232,29 @@ export function ThinkingPill({
   const labelRef = React.useRef<HTMLSpanElement>(null)
   const dotRefs = React.useRef<(HTMLSpanElement | null)[]>([])
   const activeRef = React.useRef(active)
+  const speedRef = React.useRef(speed)
+  const colorsRef = React.useRef(colors)
+  const colorKey = colors.join("|")
   const kickRef = React.useRef<() => void>(() => {})
+  const updateColorsRef = React.useRef<() => void>(() => {})
   const releaseRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   // The one switch between the WebGL canvas and the CSS fallback. Only the effect below sets it.
   const [fallback, setFallback] = React.useState(false)
-  const colorKey = colors.join("|")
 
   React.useEffect(() => {
     activeRef.current = active
     kickRef.current()
   }, [active])
+
+  React.useEffect(() => {
+    speedRef.current = speed
+    kickRef.current()
+  }, [speed])
+
+  React.useEffect(() => {
+    colorsRef.current = colors
+    updateColorsRef.current()
+  }, [colorKey, colors])
 
   React.useEffect(() => {
     const canvas = canvasRef.current
@@ -262,7 +275,6 @@ export function ThinkingPill({
       return
     }
     const lose = gl.getExtension("WEBGL_lose_context")
-    const colorData = resample(colors)
 
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches
     const dpr = Math.min(window.devicePixelRatio || 1, 1.25)
@@ -273,9 +285,9 @@ export function ThinkingPill({
     let visible = document.visibilityState === "visible"
     let inView = true
     let on = activeRef.current ? 1 : 0
+    let phase = 0
     let last = performance.now()
     let lastDraw = -Infinity
-    const start = last
     const FRAME_MS = 40 // ~25 fps saves GPU power while maintaining smooth aurora sweep
 
     let prog: WebGLProgram | null = null
@@ -286,6 +298,7 @@ export function ThinkingPill({
     let uPx: WebGLUniformLocation | null = null
     let uPh: WebGLUniformLocation | null = null
     let uOn: WebGLUniformLocation | null = null
+    let uCol: WebGLUniformLocation | null = null
 
     // Everything the frame loop draws with. Runs on mount and again after a restored context.
     function build() {
@@ -310,7 +323,8 @@ export function ThinkingPill({
       uPx = gl!.getUniformLocation(prog, "uPx")
       uPh = gl!.getUniformLocation(prog, "uPh")
       uOn = gl!.getUniformLocation(prog, "uOn")
-      gl!.uniform3fv(gl!.getUniformLocation(prog, "uCol"), colorData)
+      uCol = gl!.getUniformLocation(prog, "uCol")
+      gl!.uniform3fv(uCol, resample(colorsRef.current))
 
       canvas!.width = pw
       canvas!.height = phh
@@ -391,12 +405,14 @@ export function ThinkingPill({
         return
       }
       lastDraw = now
-      const t = reduce ? 0 : ((now - start) / 1000) * Math.max(speed, 0)
-      const ph = (TAU * (((t % LOOP) + LOOP) % LOOP)) / LOOP
-      // Ease the aurora toward its target over roughly half a second.
+      // Ease the aurora and smoothly integrate phase across speed changes without jumping.
       const target = activeRef.current ? 1 : 0
       const dt = Math.min((now - last) / 1000, 0.1)
       last = now
+      if (!reduce) {
+        phase = (phase + (dt * TAU * Math.max(speedRef.current, 0)) / LOOP) % TAU
+      }
+      const ph = reduce ? 0 : phase
       on = reduce ? target : on + (target - on) * (1 - Math.exp(-dt * 6))
       if (Math.abs(target - on) < 0.002) on = target
 
@@ -431,6 +447,13 @@ export function ThinkingPill({
         raf = requestAnimationFrame(frame)
       }
     }
+    updateColorsRef.current = () => {
+      if (gl && prog && uCol && !gl.isContextLost()) {
+        gl.useProgram(prog)
+        gl.uniform3fv(uCol, resample(colorsRef.current))
+        if (!raf) kickRef.current()
+      }
+    }
 
     if (gl.isContextLost()) {
       // Lost before this run began: show the fallback until the restore event rebuilds it.
@@ -447,6 +470,7 @@ export function ThinkingPill({
     return () => {
       destroy()
       kickRef.current = () => {}
+      updateColorsRef.current = () => {}
       io.disconnect()
       document.removeEventListener("visibilitychange", onVisibility)
       canvas.removeEventListener("webglcontextlost", onLost)
@@ -462,7 +486,7 @@ export function ThinkingPill({
       }, 0)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [width, h, speed, colorKey])
+  }, [width, h])
 
   // Coming back from the fallback, React clears the inline label opacity it set; one frame puts it back.
   React.useEffect(() => {
@@ -567,6 +591,7 @@ export function ThinkingPill({
           visibility: fallback ? "hidden" : undefined,
         }}
       />
+      <style>{`@keyframes vd-pill-label-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}.vd-pill-label-glide{display:inline-flex;align-items:baseline;animation:vd-pill-label-in 200ms cubic-bezier(0.22,1,0.36,1)}@media (prefers-reduced-motion:reduce){.vd-pill-label-glide{animation:none!important}}`}</style>
       <div
         style={{
           position: "absolute",
@@ -577,7 +602,7 @@ export function ThinkingPill({
           whiteSpace: "nowrap",
           fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif',
           fontSize: h * FONT,
-          fontWeight: 400,
+          fontWeight: 450,
           letterSpacing: "0.008em",
           lineHeight: 1,
           color: "#fff",
@@ -598,7 +623,7 @@ export function ThinkingPill({
             ...(fallback ? { opacity: active ? 1 : 0.6, transition: "opacity 0.6s ease" } : null),
           }}
         >
-          <span style={{ position: "relative" }}>
+          <span key={label} className="vd-pill-label-glide" style={{ position: "relative" }}>
             {label}
             {shimmer && (
               <span

@@ -7,8 +7,9 @@ import {
   useVoiceAssistant,
 } from "@livekit/components-react";
 import { RoomEvent, Track } from "livekit-client";
-import { Mic, MicOff, Phone, PhoneOff, Send, ShieldCheck } from "lucide-react";
+import { Globe, Mic, MicOff, Phone, PhoneOff, Send, ShieldCheck } from "lucide-react";
 import type { CallEventItem } from "../App.tsx";
+import { TextMarquee } from "./ui/text-marquee.tsx";
 import { ThinkingPill } from "./ui/thinking-pill.tsx";
 
 interface CallerProps {
@@ -31,9 +32,12 @@ export const SYNTHETIC_CALLERS = [
   { id: "PAT-103", name: "Vikram Joshi", phone: "9820555666", pin: "9999", note: "No active booking" },
 ];
 
+const IDLE_OBSIDIAN_TEAL = ["#05131a", "#092a36", "#0e4f5c", "#0f766e", "#093142", "#061822"];
 const COOL_PALETTE = ["#0b5f8a", "#139fb8", "#2f7cf2", "#5a4cf0", "#3b1fa8"];
-const WARM_PALETTE = ["#b8401a", "#d9792a", "#e0a640", "#d2507a", "#8a1f6e"];
-const AMBER_PALETTE = ["#78350f", "#b45309", "#d97706", "#f59e0b", "#fbbf24", "#d97706"];
+const COOL_TEAL_INDIGO = ["#0d9488", "#0284c7", "#2563eb", "#4f46e5", "#0f766e"];
+const WARM_PALETTE = ["#c2410c", "#ea580c", "#f59e0b", "#fb7185", "#be123c"];
+const RECOVERY_GOLD_PALETTE = ["#78350f", "#d97706", "#f59e0b", "#fbbf24", "#d97706", "#92400e"];
+const EMERALD_PALETTE = ["#064e3b", "#047857", "#10b981", "#34d399", "#059669", "#065f46"];
 
 interface PillViewState {
   label: string;
@@ -77,7 +81,7 @@ function derivePillState(
   const maxTurnId = events.reduce((max, ev) => (ev.turn_id > max ? ev.turn_id : max), -1);
   const turnEvents = maxTurnId >= 0 ? events.filter((ev) => ev.turn_id === maxTurnId) : [];
 
-  // HARD RULE: Never show "Done" unless current turn has a db_verified === true receipt.
+  // HARD RULE: Never show "Booking verified" unless current turn has a db_verified === true receipt.
   const hasTurnDbReceipt = turnEvents.some((ev) => {
     if (ev.event_type === "tool_result") {
       const toolName = String(ev.payload?.tool ?? "");
@@ -108,7 +112,7 @@ function derivePillState(
     return {
       label: "Connecting",
       colors: COOL_PALETTE,
-      speed: 1.0,
+      speed: 0.9,
       active: true,
       dots: true,
       shimmer: true,
@@ -120,7 +124,7 @@ function derivePillState(
     return {
       label: "Listening",
       colors: COOL_PALETTE,
-      speed: 1.0,
+      speed: 0.9,
       active: true,
       dots: true,
       shimmer: true,
@@ -130,12 +134,13 @@ function derivePillState(
 
   if (hasTurnDbReceipt) {
     return {
-      label: "Done",
-      speed: 1.0,
-      active: false,
+      label: "Booking verified",
+      colors: EMERALD_PALETTE,
+      speed: 0.4,
+      active: true,
       dots: false,
-      shimmer: false,
-      ariaLabel: "Done — verified in clinic records",
+      shimmer: true,
+      ariaLabel: "Booking verified in clinic records",
     };
   }
 
@@ -146,15 +151,51 @@ function derivePillState(
   const latestToolOutput = (latestToolEv?.payload?.output ?? {}) as Record<string, unknown>;
   const latestEvent = turnEvents.length ? turnEvents[turnEvents.length - 1] : null;
 
-  if (
+  const hasSlotTaken =
+    latestToolOutput.error === "SLOT_TAKEN" ||
+    latestStateChange?.payload?.error === "SLOT_TAKEN" ||
+    latestEvent?.event_type === "slot_conflict";
+
+  const hasEscalationOrError =
+    latestEvent?.event_type === "escalation_needed" ||
+    latestEvent?.event_type === "llm_error" ||
+    (latestEvent?.event_type === "llm_timeout" && latestEvent.payload?.giving_up === true);
+
+  const hasTimeoutOrUnknown =
     latestStateChange?.payload?.state === "UNKNOWN" ||
     latestToolOutput.error === "TIMEOUT_UNKNOWN" ||
-    latestEvent?.event_type === "timeout_unknown"
-  ) {
+    latestEvent?.event_type === "timeout_unknown" ||
+    latestEvent?.event_type === "llm_timeout";
+
+  if (hasSlotTaken) {
     return {
-      label: "Verifying",
-      colors: AMBER_PALETTE,
-      speed: 1.2,
+      label: "Finding alternatives",
+      colors: RECOVERY_GOLD_PALETTE,
+      speed: 1.8,
+      active: true,
+      dots: true,
+      shimmer: true,
+      ariaLabel: "Finding alternative slots",
+    };
+  }
+
+  if (hasEscalationOrError) {
+    return {
+      label: "Reconnecting",
+      colors: RECOVERY_GOLD_PALETTE,
+      speed: 1.8,
+      active: true,
+      dots: true,
+      shimmer: true,
+      ariaLabel: "Recovering connection and escalating cleanly",
+    };
+  }
+
+  if (hasTimeoutOrUnknown) {
+    return {
+      label: "Verifying status",
+      colors: RECOVERY_GOLD_PALETTE,
+      speed: 1.8,
       active: true,
       dots: true,
       shimmer: true,
@@ -167,8 +208,8 @@ function derivePillState(
     if (toolName === "list_available_slots") {
       return {
         label: "Searching slots",
-        colors: COOL_PALETTE,
-        speed: 1.5,
+        colors: COOL_TEAL_INDIGO,
+        speed: 1.6,
         active: true,
         dots: true,
         shimmer: true,
@@ -177,9 +218,9 @@ function derivePillState(
     }
     if (toolName === "search_business_facts") {
       return {
-        label: "Checking info",
-        colors: COOL_PALETTE,
-        speed: 1.0,
+        label: "Checking clinic info",
+        colors: COOL_TEAL_INDIGO,
+        speed: 1.6,
         active: true,
         dots: true,
         shimmer: true,
@@ -190,7 +231,7 @@ function derivePillState(
       return {
         label: "Booking appointment",
         colors: WARM_PALETTE,
-        speed: 0.9,
+        speed: 1.3,
         active: true,
         dots: true,
         shimmer: true,
@@ -199,9 +240,9 @@ function derivePillState(
     }
     if (toolName === "reschedule_appointment") {
       return {
-        label: "Updating",
+        label: "Updating booking",
         colors: WARM_PALETTE,
-        speed: 0.9,
+        speed: 1.3,
         active: true,
         dots: true,
         shimmer: true,
@@ -212,7 +253,7 @@ function derivePillState(
       return {
         label: "Cancelling",
         colors: WARM_PALETTE,
-        speed: 0.9,
+        speed: 1.3,
         active: true,
         dots: true,
         shimmer: true,
@@ -221,9 +262,9 @@ function derivePillState(
     }
     if (toolName === "get_operation_status") {
       return {
-        label: "Verifying",
-        colors: AMBER_PALETTE,
-        speed: 1.2,
+        label: "Verifying status",
+        colors: RECOVERY_GOLD_PALETTE,
+        speed: 1.8,
         active: true,
         dots: true,
         shimmer: true,
@@ -231,23 +272,59 @@ function derivePillState(
       };
     }
     return {
-      label: "Thinking",
-      speed: 1.0,
+      label: "Understanding",
+      speed: 1.2,
       active: true,
       dots: true,
       shimmer: true,
-      ariaLabel: "Thinking",
+      ariaLabel: "Understanding your request",
     };
   }
 
   return {
     label: "Speaking",
-    speed: 1.0,
+    colors: COOL_PALETTE,
+    speed: 0.85,
     active: true,
     dots: false,
     shimmer: true,
     ariaLabel: "VeriDesk is speaking",
   };
+}
+
+const MULTILINGUAL_LABELS = ["English", "हिन्दी (Hindi)", "Hinglish", "मराठी (Marathi)"];
+
+function LanguageMarqueeRow() {
+  return (
+    <div className="voice-stage-subheader">
+      <div
+        className="lang-marquee-pill"
+        aria-label="Supported languages: English, Hindi, Hinglish, Marathi"
+      >
+        <TextMarquee
+          speed={1.4}
+          itemHeight={28}
+          height={28}
+          prefix={<Globe size={13} color="#2dd4bf" aria-hidden="true" />}
+          suffix={
+            <span style={{ fontSize: 12, fontWeight: 500, color: "var(--muted)" }}>
+              Supported
+            </span>
+          }
+        >
+          {MULTILINGUAL_LABELS.map((lang) => (
+            <span
+              key={lang}
+              style={{ fontSize: 13, fontWeight: 650, color: "#f8fafc", letterSpacing: "0.01em" }}
+            >
+              {lang}
+            </span>
+          ))}
+        </TextMarquee>
+      </div>
+      <span className="lang-marquee-note">Auto-detects language &amp; accents</span>
+    </div>
+  );
 }
 
 export function Caller(props: CallerProps) {
@@ -275,16 +352,20 @@ export function Caller(props: CallerProps) {
 
             <div style={{ marginLeft: "auto", flexShrink: 0 }}>
               <ThinkingPill
-                width={isMobile ? 180 : 210}
-                height={isMobile ? 40 : 38}
+                width={isMobile ? 192 : 226}
+                height={40}
                 label="Ready"
-                active={false}
+                colors={IDLE_OBSIDIAN_TEAL}
+                speed={0.35}
+                active={true}
                 dots={false}
                 shimmer={false}
                 aria-label="VeriDesk ready"
               />
             </div>
           </div>
+
+          <LanguageMarqueeRow />
 
           <div className="call-control-strip desktop-only-control">
             <div style={{ fontSize: 13, color: "var(--muted)", flex: "1 1 200px" }}>
@@ -367,6 +448,7 @@ function ConnectedCaller({
   const [localTyped, setLocalTyped] = useState<Array<{ key: string; text: string; timestampMs: number }>>([]);
 
   const transcriptBoxRef = useRef<HTMLDivElement>(null);
+  const transcriptEndRef = useRef<HTMLDivElement>(null);
   const segTimestampsRef = useRef<Map<string, number>>(new Map());
   const prevStateRef = useRef<string>(state);
   const turnEndAtRef = useRef<number | null>(null);
@@ -520,13 +602,16 @@ function ConnectedCaller({
     return merged.sort((a, b) => a.timestampMs - b.timestampMs);
   }, [transcriptions, polledEvents, localTyped]);
 
-  // Smooth auto-scroll to newest turn when user is near the bottom or new lines arrive.
+  // Smooth auto-scroll to newest turn without jittering on interim updates.
   useEffect(() => {
     const box = transcriptBoxRef.current;
     if (!box) return;
     const addedNew = transcriptEntries.length > prevEntriesLenRef.current;
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
-    if (addedNew || nearBottom) {
+    const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (addedNew && transcriptEndRef.current) {
+      transcriptEndRef.current.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "end" });
+    } else if (nearBottom) {
       box.scrollTop = box.scrollHeight;
     }
     prevEntriesLenRef.current = transcriptEntries.length;
@@ -558,8 +643,8 @@ function ConnectedCaller({
 
           <div style={{ marginLeft: "auto", flexShrink: 0 }}>
             <ThinkingPill
-              width={isMobile ? 180 : 210}
-              height={isMobile ? 40 : 38}
+              width={isMobile ? 192 : 226}
+              height={40}
               label={pillState.label}
               colors={pillState.colors}
               speed={pillState.speed}
@@ -570,6 +655,8 @@ function ConnectedCaller({
             />
           </div>
         </div>
+
+        <LanguageMarqueeRow />
 
         {/* Desktop inline control strip */}
         <div className="call-control-strip desktop-only-control">
@@ -641,6 +728,7 @@ function ConnectedCaller({
               </div>
             ))
           )}
+          <div ref={transcriptEndRef} aria-hidden="true" style={{ height: 1, flexShrink: 0 }} />
         </div>
 
         <form onSubmit={sendTextTurn} style={{ display: "flex", gap: 8, minWidth: 0 }}>

@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { Activity, Calendar, CheckCircle2, Clock, AlertCircle, ShieldAlert } from "lucide-react";
 import type { AppointmentItem, CallEventItem } from "../App.tsx";
 import { Loader } from "./ui/loader.tsx";
@@ -20,6 +21,7 @@ interface ActionRow {
   badgeTone: "green" | "amber" | "red" | "blue" | "";
   timeLabel: string;
   kind: "completed" | "pending" | "alert" | "info";
+  isLive?: boolean;
 }
 
 function deriveCurrentStatus(
@@ -27,7 +29,16 @@ function deriveCurrentStatus(
   agentVoiceState: string,
   events: CallEventItem[],
   pendingHandoffCount: number,
-): { title: string; subtitle: string; badgeText: string; toneClass: string; orbColor: string; orbShape: "sphere" | "ripple"; speed: number } {
+): {
+  title: string;
+  subtitle: string;
+  badgeText: string;
+  toneClass: string;
+  orbColor: string;
+  orbShape: "sphere" | "ripple";
+  speed: number;
+  isLivePulse: boolean;
+} {
   if (!connected) {
     return {
       title: "Ready for your call",
@@ -37,6 +48,7 @@ function deriveCurrentStatus(
       orbColor: "#64748b",
       orbShape: "sphere",
       speed: 0.4,
+      isLivePulse: false,
     };
   }
 
@@ -73,7 +85,8 @@ function deriveCurrentStatus(
       toneClass: "green",
       orbColor: "#10b981",
       orbShape: "sphere",
-      speed: 1.0,
+      speed: 0.9,
+      isLivePulse: false,
     };
   }
 
@@ -85,9 +98,44 @@ function deriveCurrentStatus(
   const latestEvent = turnEvents.length ? turnEvents[turnEvents.length - 1] : null;
 
   if (
+    latestToolOut.error === "SLOT_TAKEN" ||
+    latestStateChange?.payload?.error === "SLOT_TAKEN" ||
+    latestEvent?.event_type === "slot_conflict"
+  ) {
+    return {
+      title: "Finding alternative slots…",
+      subtitle: "Requested slot was just booked; retrieving open alternatives.",
+      badgeText: "Recovering",
+      toneClass: "amber",
+      orbColor: "#f59e0b",
+      orbShape: "ripple",
+      speed: 1.4,
+      isLivePulse: true,
+    };
+  }
+
+  if (
+    latestEvent?.event_type === "escalation_needed" ||
+    latestEvent?.event_type === "llm_error" ||
+    (latestEvent?.event_type === "llm_timeout" && latestEvent.payload?.giving_up === true)
+  ) {
+    return {
+      title: "Reconnecting clinic assistant…",
+      subtitle: "System response was delayed; switching to safe fallback.",
+      badgeText: "Recovering",
+      toneClass: "amber",
+      orbColor: "#f59e0b",
+      orbShape: "ripple",
+      speed: 1.5,
+      isLivePulse: true,
+    };
+  }
+
+  if (
     latestStateChange?.payload?.state === "UNKNOWN" ||
     latestToolOut.error === "TIMEOUT_UNKNOWN" ||
-    latestEvent?.event_type === "timeout_unknown"
+    latestEvent?.event_type === "timeout_unknown" ||
+    latestEvent?.event_type === "llm_timeout"
   ) {
     return {
       title: "Verifying saved status…",
@@ -96,7 +144,8 @@ function deriveCurrentStatus(
       toneClass: "amber",
       orbColor: "#f59e0b",
       orbShape: "ripple",
-      speed: 1.2,
+      speed: 1.3,
+      isLivePulse: true,
     };
   }
 
@@ -109,6 +158,7 @@ function deriveCurrentStatus(
       orbColor: "#f59e0b",
       orbShape: "ripple",
       speed: 1.15,
+      isLivePulse: true,
     };
   }
 
@@ -123,17 +173,19 @@ function deriveCurrentStatus(
         orbColor: "#38bdf8",
         orbShape: "sphere",
         speed: 1.4,
+        isLivePulse: true,
       };
     }
     if (toolName === "search_business_facts") {
       return {
-        title: "Checking clinic information…",
+        title: "Checking clinic info…",
         subtitle: "Looking up verified clinic hours, fees, and policies.",
         badgeText: "In Progress",
         toneClass: "blue",
         orbColor: "#38bdf8",
         orbShape: "sphere",
-        speed: 1.2,
+        speed: 1.3,
+        isLivePulse: true,
       };
     }
     if (toolName === "book_appointment") {
@@ -144,18 +196,20 @@ function deriveCurrentStatus(
         toneClass: "amber",
         orbColor: "#f59e0b",
         orbShape: "sphere",
-        speed: 1.2,
+        speed: 1.3,
+        isLivePulse: true,
       };
     }
     if (toolName === "reschedule_appointment") {
       return {
-        title: "Updating your appointment…",
+        title: "Updating your booking…",
         subtitle: "Moving your booking safely without losing your current slot.",
         badgeText: "In Progress",
         toneClass: "amber",
         orbColor: "#f59e0b",
         orbShape: "sphere",
-        speed: 1.2,
+        speed: 1.3,
+        isLivePulse: true,
       };
     }
     if (toolName === "cancel_appointment") {
@@ -166,17 +220,19 @@ function deriveCurrentStatus(
         toneClass: "amber",
         orbColor: "#f59e0b",
         orbShape: "sphere",
-        speed: 1.2,
+        speed: 1.3,
+        isLivePulse: true,
       };
     }
     return {
-      title: "Working on your request…",
+      title: "Understanding your request…",
       subtitle: "Checking clinic schedule and patient details.",
       badgeText: "In Progress",
       toneClass: "blue",
       orbColor: "#38bdf8",
       orbShape: "sphere",
       speed: 1.2,
+      isLivePulse: true,
     };
   }
 
@@ -191,7 +247,8 @@ function deriveCurrentStatus(
       toneClass: "amber",
       orbColor: "#f59e0b",
       orbShape: "ripple",
-      speed: 1.0,
+      speed: 1.1,
+      isLivePulse: true,
     };
   }
 
@@ -204,6 +261,7 @@ function deriveCurrentStatus(
       orbColor: "#10b981",
       orbShape: "sphere",
       speed: 1.0,
+      isLivePulse: true,
     };
   }
 
@@ -215,7 +273,8 @@ function deriveCurrentStatus(
       toneClass: "blue",
       orbColor: "#10b981",
       orbShape: "sphere",
-      speed: 1.1,
+      speed: 1.0,
+      isLivePulse: false,
     };
   }
 
@@ -227,6 +286,7 @@ function deriveCurrentStatus(
     orbColor: "#10b981",
     orbShape: "sphere",
     speed: 1.0,
+    isLivePulse: false,
   };
 }
 
@@ -234,7 +294,6 @@ function buildActionResults(events: CallEventItem[]): ActionRow[] {
   const rows: ActionRow[] = [];
   const coveredDbTurns = new Set<string>();
 
-  // Record turn keys handled by tool_result so db_verified/reconciled doesn't duplicate the same step.
   for (const ev of events) {
     if (ev.event_type === "tool_result") {
       const tool = String(ev.payload?.tool ?? "");
@@ -295,6 +354,7 @@ function buildActionResults(events: CallEventItem[]): ActionRow[] {
           badgeTone: slots.length > 0 ? "blue" : "amber",
           timeLabel,
           kind: slots.length > 0 ? "pending" : "alert",
+          isLive: slots.length > 0,
         });
         continue;
       }
@@ -327,12 +387,13 @@ function buildActionResults(events: CallEventItem[]): ActionRow[] {
         } else if (out.error === "SLOT_TAKEN") {
           rows.push({
             key: `act-${ev.id}-${ev.turn_id}`,
-            title: "Requested slot was just taken",
+            title: "Requested slot was just taken — finding alternatives",
             detail: "Alternative available slots offered instead.",
-            badgeText: "Slot Taken",
+            badgeText: "Recovering",
             badgeTone: "amber",
             timeLabel,
             kind: "alert",
+            isLive: true,
           });
         } else if (out.error === "CONFIRMATION_REQUIRED") {
           rows.push({
@@ -343,16 +404,18 @@ function buildActionResults(events: CallEventItem[]): ActionRow[] {
             badgeTone: "amber",
             timeLabel,
             kind: "pending",
+            isLive: true,
           });
         } else if (out.error === "TIMEOUT_UNKNOWN") {
           rows.push({
             key: `act-${ev.id}-${ev.turn_id}`,
-            title: "Delayed save response — verifying status",
+            title: "Delayed save response — verifying saved status",
             detail: "Checking clinic records before confirming.",
             badgeText: "Verifying",
             badgeTone: "amber",
             timeLabel,
             kind: "pending",
+            isLive: true,
           });
         } else {
           rows.push({
@@ -388,16 +451,18 @@ function buildActionResults(events: CallEventItem[]): ActionRow[] {
             badgeTone: "amber",
             timeLabel,
             kind: "pending",
+            isLive: true,
           });
         } else if (out.error === "TIMEOUT_UNKNOWN") {
           rows.push({
             key: `act-${ev.id}-${ev.turn_id}`,
-            title: "Delayed update response — verifying status",
+            title: "Delayed update response — verifying saved status",
             detail: "Checking clinic records before confirming.",
             badgeText: "Verifying",
             badgeTone: "amber",
             timeLabel,
             kind: "pending",
+            isLive: true,
           });
         } else {
           rows.push({
@@ -433,6 +498,7 @@ function buildActionResults(events: CallEventItem[]): ActionRow[] {
             badgeTone: "amber",
             timeLabel,
             kind: "pending",
+            isLive: true,
           });
         } else {
           rows.push({
@@ -483,6 +549,7 @@ function buildActionResults(events: CallEventItem[]): ActionRow[] {
           badgeTone: "amber",
           timeLabel,
           kind: "pending",
+          isLive: !isCallback,
         });
       }
       continue;
@@ -516,6 +583,17 @@ function buildActionResults(events: CallEventItem[]): ActionRow[] {
         badgeTone: "amber",
         timeLabel,
         kind: "alert",
+      });
+    } else if (ev.event_type === "llm_timeout" || ev.event_type === "escalation_needed") {
+      rows.push({
+        key: `rec-${ev.id}-${ev.turn_id}`,
+        title: ev.event_type === "escalation_needed" ? "Recovered from delayed response" : "Checking clinic response delay…",
+        detail: "Keeping your records safe while reconnecting cleanly.",
+        badgeText: "Recovering",
+        badgeTone: "amber",
+        timeLabel,
+        kind: "alert",
+        isLive: ev.event_type === "llm_timeout",
       });
     }
   }
@@ -557,6 +635,58 @@ export function Ledger({
   events,
   appointments,
 }: LedgerProps) {
+  const seenReceiptsRef = useRef<Set<string>>(new Set());
+  const pulseTimersRef = useRef<Map<string, number>>(new Map());
+  const [pulseMap, setPulseMap] = useState<Map<string, "emerald" | "amber">>(() => new Map());
+
+  useEffect(() => {
+    const timers = pulseTimersRef.current;
+    return () => {
+      timers.forEach((t) => window.clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  // Trigger a clean 2-second emerald (book/reschedule) or amber (cancel) pulse on newly verified mutations.
+  useEffect(() => {
+    for (const ev of events) {
+      let payload: Record<string, unknown> | null = null;
+      if (ev.event_type === "tool_result") {
+        payload = (ev.payload?.output ?? null) as Record<string, unknown> | null;
+      } else if (ev.event_type === "db_verified" || ev.event_type === "reconciled") {
+        payload = ev.payload ?? null;
+      }
+      if (!payload || payload.db_verified !== true) continue;
+      const bid = typeof payload.booking_id === "string" ? payload.booking_id : "";
+      if (!bid) continue;
+
+      const receiptKey = `${ev.turn_id}-${String(payload.operation ?? "")}-${bid}`;
+      if (seenReceiptsRef.current.has(receiptKey)) continue;
+      seenReceiptsRef.current.add(receiptKey);
+
+      const tone: "emerald" | "amber" = payload.operation === "cancel" ? "amber" : "emerald";
+      setPulseMap((prev) => {
+        const next = new Map(prev);
+        next.set(bid, tone);
+        return next;
+      });
+      const prevTimer = pulseTimersRef.current.get(bid);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+      }
+      const timer = window.setTimeout(() => {
+        pulseTimersRef.current.delete(bid);
+        setPulseMap((prev) => {
+          if (!prev.has(bid)) return prev;
+          const next = new Map(prev);
+          next.delete(bid);
+          return next;
+        });
+      }, 2000);
+      pulseTimersRef.current.set(bid, timer);
+    }
+  }, [events]);
+
   const currentStatus = deriveCurrentStatus(connected, agentVoiceState, events, pendingHandoffCount);
   const actionRows = buildActionResults(events);
   const { rescheduledIds, touchedIds } = getRescheduledAndTouchedIds(events);
@@ -583,14 +713,21 @@ export function Ledger({
             <Activity size={16} color="#2dd4bf" aria-hidden="true" /> Status
           </h2>
           <span className={`pill ${currentStatus.toneClass}`} aria-live="polite">
-            <Loader
-              size="sm"
-              shape={currentStatus.orbShape}
-              color={currentStatus.orbColor}
-              speed={currentStatus.speed}
-              width={14}
-              height={14}
-            />
+            {currentStatus.isLivePulse ? (
+              <span
+                className={`vd-pulse-dot ${currentStatus.toneClass === "amber" ? "amber" : currentStatus.toneClass === "blue" ? "blue" : "green"}`}
+                aria-hidden="true"
+              />
+            ) : (
+              <Loader
+                size="sm"
+                shape={currentStatus.orbShape}
+                color={currentStatus.orbColor}
+                speed={currentStatus.speed}
+                width={14}
+                height={14}
+              />
+            )}
             {currentStatus.badgeText}
           </span>
         </div>
@@ -619,7 +756,7 @@ export function Ledger({
             actionRows.map((row) => (
               <div
                 key={row.key}
-                className="event-item"
+                className="event-item action-row-enter"
                 style={{
                   borderColor:
                     row.kind === "completed"
@@ -645,6 +782,12 @@ export function Ledger({
                     {row.title}
                   </strong>
                   <span className={`pill ${row.badgeTone}`} style={{ flexShrink: 0 }}>
+                    {row.isLive && (
+                      <span
+                        className={`vd-pulse-dot ${row.badgeTone === "amber" ? "amber" : "blue"}`}
+                        aria-hidden="true"
+                      />
+                    )}
                     {row.badgeText}
                   </span>
                 </div>
@@ -689,11 +832,12 @@ export function Ledger({
               const badgeLabel = isCancelled ? "Cancelled" : isRescheduled ? "Rescheduled" : "Confirmed";
               const badgeClass = isCancelled ? "red" : isRescheduled ? "blue" : "green";
               const wasUpdatedNow = touchedIds.has(apt.id);
+              const activePulse = pulseMap.get(apt.id);
 
               return (
                 <div
                   key={apt.id}
-                  className="event-item"
+                  className={`event-item ${activePulse === "emerald" ? "apt-pulse-emerald" : activePulse === "amber" ? "apt-pulse-amber" : ""}`}
                   style={{
                     borderColor: wasUpdatedNow ? "rgba(45, 212, 191, 0.55)" : "var(--border)",
                   }}

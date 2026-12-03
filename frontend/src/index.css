@@ -315,6 +315,44 @@ input:focus-visible,
   gap: 8px;
 }
 
+.voice-stage-subheader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lang-marquee-pill {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 9999px;
+  padding: 4px 14px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.lang-marquee-note {
+  font-size: 12px;
+  color: var(--subtle);
+}
+
+@media (min-width: 768px) {
+  .lang-marquee-pill {
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+}
+
+@media (max-width: 639px) {
+  .lang-marquee-note {
+    display: none;
+  }
+}
+
 .card-title {
   margin: 0;
   font-size: 16px;
@@ -618,6 +656,108 @@ code, pre {
 
 .lk-audio-bar[data-lk-highlighted="true"] {
   background: #2dd4bf;
+}
+
+/* Smooth real-time motion transitions across transcript, actions, status & appointments */
+@keyframes vd-slide-up-in {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes vd-dot-pulse {
+  0%, 100% {
+    transform: scale(0.9);
+    opacity: 0.95;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 0.45;
+  }
+}
+
+@keyframes vd-apt-emerald-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55);
+    border-color: #34d399;
+    background: rgba(6, 78, 59, 0.36);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
+    border-color: rgba(52, 211, 153, 0.65);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+    background: rgba(15, 23, 42, 0.8);
+  }
+}
+
+@keyframes vd-apt-amber-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55);
+    border-color: #fbbf24;
+    background: rgba(120, 53, 15, 0.36);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);
+    border-color: rgba(251, 191, 36, 0.65);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);
+    background: rgba(15, 23, 42, 0.8);
+  }
+}
+
+.transcript-bubble {
+  animation: vd-slide-up-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.action-row-enter {
+  animation: vd-slide-up-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: border-color 0.25s ease, background-color 0.25s ease;
+}
+
+.vd-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: vd-dot-pulse 1.3s ease-in-out infinite;
+}
+
+.vd-pulse-dot.green {
+  background: #34d399;
+}
+
+.vd-pulse-dot.blue {
+  background: #38bdf8;
+}
+
+.vd-pulse-dot.amber {
+  background: #fbbf24;
+}
+
+.apt-pulse-emerald {
+  animation: vd-apt-emerald-pulse 2s ease-out;
+}
+
+.apt-pulse-amber {
+  animation: vd-apt-amber-pulse 2s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* Tablet breakpoint: stack columns cleanly */
