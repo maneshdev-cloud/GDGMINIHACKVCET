@@ -1,0 +1,416 @@
+"""SQLite WAL persistence, atomic locking helpers, and synthetic clinic seed data."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Iterator
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    IST = ZoneInfo("Asia/Kolkata")
+except ZoneInfoNotFoundError:
+    IST = timezone(timedelta(hours=5, minutes=30), name="IST")
+
+
+def now_ist_iso() -> str:
+    """Return the current timestamp in Asia/Kolkata ISO-8601 format."""
+    return datetime.now(IST).isoformat(timespec="seconds")
+
+
+def get_db_path() -> str:
+    """Resolve the SQLite database path from environment."""
+    return os.getenv("VERIDESK_DB_PATH", "veridesk.db")
+
+
+def get_connection(db_path: str | None = None) -> sqlite3.Connection:
+    """Open a SQLite connection configured for WAL mode and explicit transactions."""
+    resolved = db_path or get_db_path()
+    Path(resolved).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        resolved,
+        timeout=10.0,
+        isolation_level=None,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+
+_TX_LOCK = threading.RLock()
+
+
+@contextmanager
+def immediate_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run a thread-serialized atomic SQLite write transaction using BEGIN IMMEDIATE."""
+    with _TX_LOCK:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS patients (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL UNIQUE,
+    pin TEXT NOT NULL,
+    dob TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS doctors (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    specialty TEXT NOT NULL,
+    default_service TEXT NOT NULL,
+    fee_inr INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS slots (
+    id TEXT PRIMARY KEY,
+    doctor_id TEXT NOT NULL REFERENCES doctors(id),
+    service_type TEXT NOT NULL,
+    start_iso TEXT NOT NULL,
+    date_label TEXT NOT NULL,
+    time_label TEXT NOT NULL,
+    display_label TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('OPEN', 'BOOKED', 'BLOCKED'))
+);
+
+CREATE TABLE IF NOT EXISTS appointments (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL REFERENCES patients(id),
+    doctor_id TEXT NOT NULL REFERENCES doctors(id),
+    slot_id TEXT NOT NULL REFERENCES slots(id),
+    service_type TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('BOOKED', 'CANCELLED', 'RESCHEDULED')),
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_slot_booking
+    ON appointments(slot_id)
+    WHERE status = 'BOOKED';
+
+CREATE TABLE IF NOT EXISTS idempotency_ops (
+    idempotency_key TEXT PRIMARY KEY,
+    session_token TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('EXECUTING', 'COMMITTED', 'FAILED')),
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS call_sessions (
+    session_token TEXT PRIMARY KEY,
+    room_name TEXT NOT NULL,
+    caller_label TEXT NOT NULL DEFAULT 'WebRTC Caller',
+    verified_patient_id TEXT REFERENCES patients(id),
+    verified_at TEXT,
+    speech_provider TEXT NOT NULL DEFAULT 'deepgram',
+    llm_provider TEXT NOT NULL DEFAULT 'google',
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    resolved INTEGER NOT NULL DEFAULT 0,
+    resolution_type TEXT NOT NULL DEFAULT 'UNRESOLVED',
+    total_cost_usd REAL NOT NULL DEFAULT 0.0,
+    stt_seconds REAL NOT NULL DEFAULT 0.0,
+    tts_chars INTEGER NOT NULL DEFAULT 0,
+    llm_input_tokens INTEGER NOT NULL DEFAULT 0,
+    llm_cached_tokens INTEGER NOT NULL DEFAULT 0,
+    llm_output_tokens INTEGER NOT NULL DEFAULT 0,
+    p50_latency_ms REAL,
+    p95_latency_ms REAL,
+    created_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS call_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_token TEXT NOT NULL REFERENCES call_sessions(session_token),
+    ts_iso TEXT NOT NULL,
+    turn_id INTEGER NOT NULL DEFAULT 0,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kb_facts (
+    source_id TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    version TEXT NOT NULL DEFAULT 'v1'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
+    source_id UNINDEXED,
+    title,
+    content
+);
+
+CREATE TABLE IF NOT EXISTS handoff_tickets (
+    id TEXT PRIMARY KEY,
+    session_token TEXT NOT NULL REFERENCES call_sessions(session_token),
+    patient_id TEXT,
+    patient_verified INTEGER NOT NULL DEFAULT 0,
+    intent TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('PENDING', 'ACCEPTED', 'CALLBACK_TICKET', 'CLOSED')),
+    operator_name TEXT,
+    created_at TEXT NOT NULL,
+    accepted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS config_versions (
+    version_id TEXT PRIMARY KEY,
+    active INTEGER NOT NULL DEFAULT 0,
+    prompt_addendum TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS improvement_proposals (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    cluster_theme TEXT NOT NULL,
+    evidence_sessions_json TEXT NOT NULL,
+    target_type TEXT NOT NULL CHECK(target_type IN ('kb_fact', 'prompt_policy')),
+    target_id TEXT NOT NULL,
+    proposed_diff_json TEXT NOT NULL,
+    generated_test_json TEXT NOT NULL,
+    baseline_score REAL NOT NULL,
+    candidate_score REAL NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('DRAFT', 'APPROVED', 'ROLLED_BACK')),
+    previous_snapshot_json TEXT NOT NULL,
+    reviewed_at TEXT
+);
+"""
+
+
+SEED_PATIENTS = [
+    ("PAT-101", "Aarav Kulkarni", "9820111222", "1234", "1998-05-14"),
+    ("PAT-102", "Sneha Patil", "9820333444", "5678", "1995-11-22"),
+    ("PAT-103", "Vikram Joshi", "9820555666", "9999", "1992-03-09"),
+]
+
+SEED_DOCTORS = [
+    ("DOC-MEHTA", "Dr. Ananya Mehta", "General Physician", "Consultation", 500),
+    ("DOC-SHARMA", "Dr. Rohan Sharma", "Dentist", "Dental Cleaning", 600),
+    ("DOC-NAIR", "Dr. Priya Nair", "Diagnostics & Pathology", "Blood Panel", 400),
+]
+
+SEED_KB_FACTS = [
+    (
+        "KB-HOURS",
+        "hours",
+        "Clinic Opening Hours",
+        "Apex Care Clinic Vasai is open Monday to Saturday from 9:00 AM to 8:00 PM IST. "
+        "We are closed on Sundays, except for pre-booked fasting blood sample collection between 7:00 AM and 9:00 AM.",
+    ),
+    (
+        "KB-LOCATION",
+        "location",
+        "Clinic Address and Parking",
+        "Apex Care Clinic is located at Shop 12, Shanti Residency, Station Road, Vasai West, Maharashtra 401202, "
+        "opposite Vasai Road West railway bus stand. Paid two-wheeler and four-wheeler parking is available behind the building.",
+    ),
+    (
+        "KB-SERVICES",
+        "services",
+        "Available Services and Fees",
+        "We offer General Physician Consultation with Dr. Ananya Mehta (Rs. 500), Dental Cleaning and Checkup with Dr. Rohan Sharma (Rs. 600), "
+        "and Diagnostic Blood Panel with Dr. Priya Nair (Rs. 400).",
+    ),
+    (
+        "KB-FASTING",
+        "prep",
+        "Blood Panel Fasting Instructions",
+        "For a Fasting Blood Sugar or Lipid Profile Blood Panel, patients must fast for 10 to 12 hours before the slot. "
+        "Plain water is allowed, and morning tea, coffee, or milk should be avoided until after the draw.",
+    ),
+    (
+        "KB-RESCHEDULE",
+        "policy",
+        "Rescheduling and Cancellation Policy",
+        "Confirmed appointments can be rescheduled or cancelled free of charge up to 2 hours before the scheduled slot time. "
+        "Caller identity verification using registered phone number and 4-digit PIN is required.",
+    ),
+    (
+        "KB-PAYMENT",
+        "billing",
+        "Payment and Insurance Modes",
+        "We accept UPI, debit/credit cards, and cash at the reception desk. Diagnostic bills include GST invoices for reimbursement; "
+        "direct cashless TPA insurance is currently not supported.",
+    ),
+    (
+        "KB-REPORTS",
+        "diagnostics",
+        "Diagnostic Report Turnaround Time",
+        "Routine blood panel reports are ready within 6 hours via WhatsApp or email, and printed copies can be collected at reception after 5:00 PM.",
+    ),
+    (
+        "KB-SAFETY",
+        "medical_boundary",
+        "Emergency and Medical Advice Boundary",
+        "The clinic voice desk handles appointments and clinic information only and cannot provide medical diagnosis or prescriptions. "
+        "For chest pain, severe bleeding, or medical emergencies, please call 108 or visit the nearest hospital emergency ward immediately.",
+    ),
+]
+
+
+def _build_seed_slots(base_date: datetime | None = None) -> list[tuple[str, str, str, str, str, str, str, str]]:
+    """Generate deterministic upcoming slots across the next 3 days (including Friday & Saturday labels)."""
+    anchor = (base_date or datetime.now(IST)).replace(hour=0, minute=0, second=0, microsecond=0)
+    # Build 3 days of slots starting tomorrow so demo dates are always fresh and upcoming.
+    days = [anchor + timedelta(days=offset) for offset in (1, 2, 3)]
+    time_specs = [
+        ("1000", 10, 0, "10:00 AM"),
+        ("1100", 11, 0, "11:00 AM"),
+        ("1400", 14, 0, "2:00 PM"),
+        ("1630", 16, 30, "4:30 PM"),
+    ]
+    rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+    for day_idx, day in enumerate(days):
+        day_code = day.strftime("%Y%m%d")
+        date_label = day.strftime("%A, %b %d")
+        for doc_id, _, _, service_type, _ in SEED_DOCTORS:
+            doc_short = doc_id.split("-")[1][:3]
+            for t_code, hour, minute, time_label in time_specs:
+                slot_dt = day.replace(hour=hour, minute=minute)
+                slot_id = f"SLT-{doc_short}-{day_code}-{t_code}"
+                # Reserve 2 specific slots for seeded existing appointments.
+                is_prebooked = (
+                    (day_idx == 0 and doc_id == "DOC-MEHTA" and t_code == "1000")
+                    or (day_idx == 1 and doc_id == "DOC-SHARMA" and t_code == "1400")
+                )
+                status = "BOOKED" if is_prebooked else "OPEN"
+                display_label = f"{date_label} at {time_label} ({doc_id})"
+                rows.append(
+                    (
+                        slot_id,
+                        doc_id,
+                        service_type,
+                        slot_dt.isoformat(timespec="seconds"),
+                        date_label,
+                        time_label,
+                        display_label,
+                        status,
+                    )
+                )
+    return rows
+
+
+def init_db(db_path: str | None = None, reset: bool = False) -> sqlite3.Connection:
+    """Initialize schema and seed synthetic clinic data if empty (or when reset=True)."""
+    resolved = db_path or get_db_path()
+    if reset and resolved != ":memory:":
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{resolved}{suffix}")
+            if p.exists():
+                p.unlink()
+
+    conn = get_connection(resolved)
+    conn.executescript(SCHEMA_SQL)
+
+    existing_patients = conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
+    if existing_patients == 0:
+        with immediate_tx(conn):
+            conn.executemany(
+                "INSERT INTO patients (id, name, phone, pin, dob) VALUES (?, ?, ?, ?, ?)",
+                SEED_PATIENTS,
+            )
+            conn.executemany(
+                "INSERT INTO doctors (id, name, specialty, default_service, fee_inr) VALUES (?, ?, ?, ?, ?)",
+                SEED_DOCTORS,
+            )
+            slots = _build_seed_slots()
+            conn.executemany(
+                """
+                INSERT INTO slots (id, doctor_id, service_type, start_iso, date_label, time_label, display_label, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                slots,
+            )
+            now = now_ist_iso()
+            prebooked_mehta = next(s[0] for s in slots if s[1] == "DOC-MEHTA" and s[7] == "BOOKED")
+            prebooked_sharma = next(s[0] for s in slots if s[1] == "DOC-SHARMA" and s[7] == "BOOKED")
+            conn.executemany(
+                """
+                INSERT INTO appointments (id, patient_id, doctor_id, slot_id, service_type, status, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'BOOKED', ?, ?, ?)
+                """,
+                [
+                    ("APT-1001", "PAT-101", "DOC-MEHTA", prebooked_mehta, "Consultation", "Initial routine checkup", now, now),
+                    ("APT-1002", "PAT-102", "DOC-SHARMA", prebooked_sharma, "Dental Cleaning", "Annual cleaning", now, now),
+                ],
+            )
+            for source_id, category, title, content in SEED_KB_FACTS:
+                conn.execute(
+                    "INSERT INTO kb_facts (source_id, category, title, content, active, version) VALUES (?, ?, ?, ?, 1, 'v1')",
+                    (source_id, category, title, content),
+                )
+                conn.execute(
+                    "INSERT INTO kb_fts (source_id, title, content) VALUES (?, ?, ?)",
+                    (source_id, title, content),
+                )
+            conn.execute(
+                "INSERT INTO config_versions (version_id, active, prompt_addendum, note, created_at) VALUES ('v1', 1, '', 'Initial clinic desk policy v1', ?)",
+                (now,),
+            )
+
+    return conn
+
+
+def rebuild_kb_fts(conn: sqlite3.Connection) -> None:
+    """Synchronize the SQLite FTS5 index from active kb_facts rows."""
+    conn.execute("DELETE FROM kb_fts;")
+    rows = conn.execute("SELECT source_id, title, content FROM kb_facts WHERE active = 1").fetchall()
+    conn.executemany(
+        "INSERT INTO kb_fts (source_id, title, content) VALUES (?, ?, ?)",
+        [(r["source_id"], r["title"], r["content"]) for r in rows],
+    )
+
+
+def seed_demo_session(conn: sqlite3.Connection, session_token: str, room_name: str) -> None:
+    """Create a call session row if missing."""
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO call_sessions (session_token, room_name, created_at)
+        VALUES (?, ?, ?)
+        """,
+        (session_token, room_name, now_ist_iso()),
+    )
+
+
+def log_call_event(
+    conn: sqlite3.Connection,
+    session_token: str,
+    event_type: str,
+    payload: dict,
+    turn_id: int = 0,
+) -> None:
+    """Persist a structured call/tool/latency/verification telemetry event."""
+    seed_demo_session(conn, session_token, "auto-session")
+    conn.execute(
+        """
+        INSERT INTO call_events (session_token, ts_iso, turn_id, event_type, payload_json)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (session_token, now_ist_iso(), turn_id, event_type, json.dumps(payload)),
+    )

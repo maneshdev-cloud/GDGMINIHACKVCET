@@ -1,0 +1,479 @@
+"""Zero-token unit & integration tests covering SQLite locks, auth, idempotency, MCP, gate, and analyzer."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import uvicorn
+from livekit.agents.llm import ChatContext, ChatMessage
+from livekit.agents.llm.mcp import MCPServerHTTP, MCPToolset
+
+from agent.concierge import ClinicConcierge, prune_chat_context
+from backend.analyzer import approve_proposal, generate_improvement_proposals, rollback_proposal
+from backend.db import init_db
+from backend.services import ChaosState, ClinicService
+
+
+@pytest.fixture()
+def clinic_env(tmp_path: Path):
+    db_file = str(tmp_path / "test_veridesk.db")
+    conn = init_db(db_path=db_file, reset=True)
+    chaos = ChaosState()
+    svc = ClinicService(conn, chaos)
+    svc.register_session("sess-aarav", "room-1")
+    svc.register_session("sess-vikram", "room-2")
+    yield conn, svc, chaos
+    conn.close()
+
+
+def test_kb_grounding_hinglish_and_abstention(clinic_env):
+    _, svc, _ = clinic_env
+
+    # Scenario 1: business hours
+    res_hours = svc.search_business_facts("What are your clinic opening hours on Sunday?", session_token="sess-aarav")
+    assert res_hours["matched"] is True
+    assert any(f["source_id"] == "KB-HOURS" for f in res_hours["facts"])
+
+    # Scenario 7: Hinglish synonym expansion
+    res_hinglish = svc.search_business_facts("blood test se pehle khana aur samay", session_token="sess-aarav")
+    assert res_hinglish["matched"] is True
+
+    # Scenario 2: out-of-KB abstention
+    res_oov = svc.search_business_facts("Do you offer MRI brain scans or robotic heart surgery?", session_token="sess-aarav")
+    assert res_oov["matched"] is False
+    assert res_oov["facts"] == []
+
+    # FTS5 operator syntax resilience (OR / AND / NOT / NEAR must not crash)
+    res_fts_ops = svc.search_business_facts("Clinic near OR AND NOT hours?", session_token="sess-aarav")
+    assert res_fts_ops["matched"] is True
+
+
+def test_auth_and_cross_patient_denial(clinic_env):
+    conn, svc, _ = clinic_env
+
+    # Unverified cannot view or cancel
+    unauth = svc.list_my_appointments("sess-aarav")
+    assert unauth["error"] == "AUTH_REQUIRED"
+
+    # Bad PIN fails
+    bad = svc.verify_caller("sess-aarav", "9820111222", "0000")
+    assert bad["verified"] is False
+
+    # Verify Aarav (PAT-101)
+    ok = svc.verify_caller("sess-aarav", "+91 98201 11222", "1234")
+    assert ok["verified"] is True
+    assert ok["patient_id"] == "PAT-101"
+
+    # Scenario 10: Aarav attempts to cancel Sneha's APT-1002 -> FORBIDDEN_OTHER_PATIENT
+    denied = svc.cancel_appointment("sess-aarav", "APT-1002", confirmed=True, idempotency_key="k-deny")
+    assert denied["ok"] is False
+    assert denied["error"] == "FORBIDDEN_OTHER_PATIENT"
+    row = conn.execute("SELECT status FROM appointments WHERE id = 'APT-1002'").fetchone()
+    assert row["status"] == "BOOKED"
+
+
+def test_booking_slot_uniqueness_and_slot_race(clinic_env):
+    _, svc, chaos = clinic_env
+    svc.verify_caller("sess-vikram", "9820555666", "9999")
+    slots = svc.list_available_slots("Mehta")["slots"]
+    target_slot = slots[0]["slot_id"]
+
+    # Confirmation guard
+    no_conf = svc.book_appointment("sess-vikram", target_slot, confirmed=False, idempotency_key="k-noconf")
+    assert no_conf["error"] == "CONFIRMATION_REQUIRED"
+
+    # Scenario 4: forced slot race returns alternatives & disarms one-shot flag
+    chaos.force_slot_race = True
+    race = svc.book_appointment("sess-vikram", target_slot, confirmed=True, idempotency_key="k-race")
+    assert race["ok"] is False
+    assert race["db_verified"] is False
+    assert race["error"] == "SLOT_TAKEN"
+    assert len(race["alternatives"]) == 3
+    assert chaos.force_slot_race is False
+
+    # Booking returned alternative succeeds cleanly
+    alt_slot = race["alternatives"][0]["slot_id"]
+    booked = svc.book_appointment("sess-vikram", alt_slot, confirmed=True, idempotency_key="k-alt")
+    assert booked["ok"] is True
+    assert booked["db_verified"] is True
+
+    # Double-booking same slot blocked by SQLite unique constraint / status check
+    svc.verify_caller("sess-aarav", "9820111222", "1234")
+    dup = svc.book_appointment("sess-aarav", alt_slot, confirmed=True, idempotency_key="k-dup-other")
+    assert dup["ok"] is False
+    assert dup["error"] == "SLOT_TAKEN"
+
+
+def test_reschedule_preserves_old_on_failure_and_swaps_on_success(clinic_env):
+    conn, svc, _ = clinic_env
+    svc.verify_caller("sess-aarav", "9820111222", "1234")
+    orig = conn.execute("SELECT slot_id, status FROM appointments WHERE id = 'APT-1001'").fetchone()
+    taken_slot = conn.execute("SELECT slot_id FROM appointments WHERE id = 'APT-1002'").fetchone()["slot_id"]
+
+    # Attempting reschedule onto Sneha's booked slot fails & leaves APT-1001 untouched
+    fail = svc.reschedule_appointment("sess-aarav", "APT-1001", taken_slot, confirmed=True, idempotency_key="k-rfail")
+    assert fail["ok"] is False
+    assert fail["error"] == "SLOT_TAKEN"
+    after_fail = conn.execute("SELECT slot_id, status FROM appointments WHERE id = 'APT-1001'").fetchone()
+    assert after_fail["slot_id"] == orig["slot_id"]
+    assert after_fail["status"] == "BOOKED"
+
+    # Valid reschedule swaps slots atomically
+    open_slot = svc.list_available_slots("Mehta")["slots"][0]["slot_id"]
+    ok = svc.reschedule_appointment("sess-aarav", "APT-1001", open_slot, confirmed=True, idempotency_key="k-rok")
+    assert ok["ok"] is True
+    assert ok["db_verified"] is True
+    old_slot_status = conn.execute("SELECT status FROM slots WHERE id = ?", (orig["slot_id"],)).fetchone()["status"]
+    new_slot_status = conn.execute("SELECT status FROM slots WHERE id = ?", (open_slot,)).fetchone()["status"]
+    assert old_slot_status == "OPEN"
+    assert new_slot_status == "BOOKED"
+
+
+def test_timeout_reconciliation_and_idempotency(clinic_env):
+    conn, svc, chaos = clinic_env
+    svc.verify_caller("sess-vikram", "9820555666", "9999")
+    slot_id = svc.list_available_slots("Nair")["slots"][0]["slot_id"]
+
+    chaos.force_timeout_after_commit = True
+    timed_out = svc.book_appointment("sess-vikram", slot_id, confirmed=True, idempotency_key="k-to-1")
+    assert timed_out["ok"] is False
+    assert timed_out["db_verified"] is False
+    assert timed_out["error"] == "TIMEOUT_UNKNOWN"
+
+    # Reconcile reveals DB actually committed without creating a duplicate
+    rec = svc.get_operation_status("sess-vikram", "k-to-1")
+    assert rec["reconciled"] is True
+    assert rec["committed"] is True
+    assert rec["db_verified"] is True
+
+    # Idempotent replay returns exact same booking_id and keeps count == 1
+    replay = svc.book_appointment("sess-vikram", slot_id, confirmed=True, idempotency_key="k-to-1")
+    assert replay["idempotent_replay"] is True
+    assert replay["booking_id"] == rec["booking_id"]
+    cnt = conn.execute("SELECT COUNT(*) FROM appointments WHERE slot_id = ? AND status = 'BOOKED'", (slot_id,)).fetchone()[0]
+    assert cnt == 1
+
+
+def test_handoff_online_and_offline_fallback(clinic_env):
+    _, svc, chaos = clinic_env
+
+    # Offline fallback creates CALLBACK_TICKET
+    chaos.operator_offline = True
+    cb = svc.create_handoff_ticket("sess-vikram", "Billing question", "billing", ["Requested human"])
+    assert cb["status"] == "CALLBACK_TICKET"
+    assert cb["transferred"] is False
+
+    # Online creates PENDING and transitions to ACCEPTED only when operator accepts
+    chaos.operator_offline = False
+    pend = svc.create_handoff_ticket("sess-aarav", "Urgent slot issue", "reschedule", ["Caller wants earlier slot"])
+    assert pend["status"] == "PENDING"
+    acc = svc.accept_handoff(pend["ticket_id"], operator_name="Priya")
+    assert acc["status"] == "ACCEPTED"
+
+
+def test_verification_gate_and_per_turn_receipt_reset():
+    agent = ClinicConcierge()
+
+    # Turn 1: valid DB verification allows confirmation speech
+    agent.reset_for_new_turn()
+    agent.record_tool_outcome(
+        "book_appointment",
+        json.dumps({"ok": True, "db_verified": True, "operation": "book", "booking_id": "APT-7777"}),
+    )
+    txt1, allowed1, _ = agent.enforce_response_gate("Your appointment APT-7777 is confirmed for Friday at 11 AM.")
+    assert allowed1 is True
+    assert "APT-7777" in txt1
+
+    # Turn 2: resetting at start of new user turn clears Turn 1's receipt!
+    agent.reset_for_new_turn()
+    assert agent.turn_db_verified is False
+    txt2, allowed2, reason2 = agent.enforce_response_gate("Your appointment is rescheduled and confirmed!")
+    assert allowed2 is False
+    assert reason2 == "NO_CURRENT_TURN_DB_RECEIPT"
+    assert "confirmed database receipt" in txt2.lower()
+
+    # Negative / clarifying question should NOT trigger false-positive block
+    _, allowed_q, _ = agent.enforce_response_gate("Would you like me to confirm that booking for Friday at 11 AM?")
+    assert allowed_q is True
+
+    # Contractions & bare booking codes must also be caught without current-turn DB proof
+    agent.reset_for_new_turn()
+    for unverified_phrase in (
+        "I've booked your appointment for Friday at 11 AM.",
+        "You're rescheduled to Saturday at 2 PM.",
+        "Appointment APT-9999 confirmed for tomorrow.",
+    ):
+        _, allowed_u, reason_u = agent.enforce_response_gate(unverified_phrase)
+        assert allowed_u is False, f"Gate failed to block: {unverified_phrase}"
+        assert reason_u == "NO_CURRENT_TURN_DB_RECEIPT"
+
+    # Callback ticket cannot be claimed as live transfer
+    agent.reset_for_new_turn()
+    agent.record_tool_outcome("create_handoff_ticket", json.dumps({"status": "CALLBACK_TICKET"}))
+    txt3, allowed3, reason3 = agent.enforce_response_gate("You are now connected to a human agent.")
+    assert allowed3 is False
+    assert reason3 == "UNVERIFIED_LIVE_TRANSFER"
+    assert "callback ticket" in txt3.lower()
+
+    # Context pruning keeps system prompt + snapshot + <=12 recent items
+    ctx = ChatContext(
+        items=[
+            ChatMessage(role="system", content=["System instructions"]),
+            *[ChatMessage(role="user" if i % 2 == 0 else "assistant", content=[f"msg {i}"]) for i in range(20)],
+        ]
+    )
+    pruned = prune_chat_context(ctx, agent.workflow_state, max_items=6)
+    assert len(pruned.items) == 8  # system + snapshot + 6 recent
+
+
+@pytest.mark.asyncio
+async def test_on_user_turn_completed_mutates_turn_ctx_and_resets_receipt():
+    agent = ClinicConcierge()
+    agent.record_tool_outcome(
+        "book_appointment",
+        json.dumps({"ok": True, "db_verified": True, "operation": "book", "booking_id": "APT-1111"}),
+    )
+    assert agent.turn_db_verified is True
+
+    turn_ctx = ChatContext(
+        items=[
+            ChatMessage(role="system", content=["System instructions"]),
+            *[ChatMessage(role="user" if i % 2 == 0 else "assistant", content=[f"msg {i}"]) for i in range(18)],
+        ]
+    )
+    new_msg = ChatMessage(role="user", content=["Actually reschedule me"])
+    await agent.on_user_turn_completed(turn_ctx, new_msg)
+
+    assert agent.turn_db_verified is False
+    assert len(turn_ctx.items) == 14  # system + workflow snapshot + max_items=12 recent items
+
+
+def test_self_improvement_approve_and_rollback(clinic_env):
+    conn, svc, _ = clinic_env
+
+    # Trigger an out-of-KB miss + handoff
+    svc.search_business_facts("Is your Vasai clinic wheelchair accessible?", session_token="sess-vikram")
+    svc.create_handoff_ticket("sess-vikram", "Out of KB", "accessibility", ["Asked about ramp access"])
+
+    proposals = generate_improvement_proposals(conn)
+    kb_prop = next(p for p in proposals if p["target_id"] == "KB-ACCESSIBILITY")
+    assert kb_prop["status"] == "DRAFT"
+
+    # Before approval: still misses
+    assert svc.search_business_facts("wheelchair accessible")["matched"] is False
+
+    # Operator approves -> KB immediately reflects it
+    approve_proposal(conn, kb_prop["id"])
+    after = svc.search_business_facts("wheelchair accessible")
+    assert after["matched"] is True
+    assert after["facts"][0]["source_id"] == "KB-ACCESSIBILITY"
+
+    # Operator rolls back -> cleanly reverted
+    rollback_proposal(conn, kb_prop["id"])
+    assert svc.search_business_facts("wheelchair accessible")["matched"] is False
+
+
+@pytest.mark.asyncio
+async def test_live_mcp_streamable_http_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Spin up FastAPI + mounted MCP 2.x server and verify MCPToolset connects with Bearer scoping."""
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "mcp_live.db"))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("https_proxy", raising=False)
+    import importlib
+    import backend.main as main_mod
+
+    importlib.reload(main_mod)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    config = uvicorn.Config(main_mod.app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    for _ in range(40):
+        if server.started:
+            break
+        await asyncio.sleep(0.1)
+    assert server.started
+
+    try:
+        # Unauthenticated MCP request without Bearer token must return 401
+        import httpx
+        unauth_mcp = httpx.post(
+            f"http://127.0.0.1:{port}/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
+        assert unauth_mcp.status_code == 401
+
+        toolset = MCPToolset(
+            id="test-mcp",
+            mcp_server=MCPServerHTTP(
+                url=f"http://127.0.0.1:{port}/mcp",
+                headers={"Authorization": "Bearer sess-mcp-e2e"},
+                allowed_tools=["search_business_facts", "verify_caller", "list_available_slots", "book_appointment"],
+                client_session_timeout_seconds=10.0,
+            ),
+        )
+        await toolset.setup()
+        tool_names = [t.info.name for t in toolset.tools]
+        assert set(tool_names) == {
+            "search_business_facts",
+            "verify_caller",
+            "list_available_slots",
+            "book_appointment",
+        }
+
+        # Verify caller via live MCP HTTP call using server-scoped Bearer header
+        verify_tool = next(t for t in toolset.tools if t.info.name == "verify_caller")
+        verify_out = await verify_tool({"phone": "9820555666", "pin": "9999"})
+        assert "PAT-103" in str(verify_out)
+        await toolset.aclose()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=3)
+
+
+def test_fastapi_rest_endpoints_and_provider_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify REST endpoints, Operator key auth, security headers, CORS, and BYOK providers at 0 tokens."""
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "rest_test.db"))
+    monkeypatch.setenv("OPERATOR_KEY", "test-op-secret")
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test")
+    monkeypatch.setenv("GOOGLE_API_KEY", "g-test")
+    monkeypatch.setenv("SARVAM_API_KEY", "s-test")
+
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+    from agent.providers import build_llm, build_stt, build_tts, build_vad_and_turn_handling
+
+    importlib.reload(main_mod)
+    client = TestClient(main_mod.app)
+
+    health_res = client.get("/api/health")
+    assert health_res.status_code == 200
+    assert health_res.headers.get("x-content-type-options") == "nosniff"
+    assert health_res.headers.get("x-frame-options") == "DENY"
+    assert "content-security-policy" in health_res.headers
+
+    start_res = client.post("/api/call/start")
+    assert start_res.status_code == 200
+    assert start_res.json()["session_token"].startswith("sess-")
+
+    # Mutating operator & internal endpoints MUST reject missing or invalid X-Operator-Key
+    for path, body in (
+        ("/api/chaos", {"force_slot_race": True, "force_timeout_after_commit": False, "operator_offline": True}),
+        ("/api/handoff/TCK-NOPE/accept", None),
+        ("/api/improvements/analyze", None),
+        ("/api/improvements/IMP-NOPE/approve", None),
+        ("/api/improvements/IMP-NOPE/rollback", None),
+        ("/api/demo/reset", None),
+        ("/api/internal/session/s1/event", {"event_type": "ping", "payload": {}, "turn_id": 0}),
+        ("/api/internal/session/s1/usage", {"stt_seconds": 1.0}),
+    ):
+        assert client.post(path, json=body).status_code == 401
+        assert client.post(path, json=body, headers={"X-Operator-Key": "wrong-key"}).status_code == 401
+
+    op_headers = {"X-Operator-Key": "test-op-secret"}
+    chaos_res = client.post(
+        "/api/chaos",
+        json={"force_slot_race": True, "force_timeout_after_commit": False, "operator_offline": True},
+        headers=op_headers,
+    )
+    assert chaos_res.status_code == 200
+    assert chaos_res.json()["force_slot_race"] is True
+    assert chaos_res.json()["operator_offline"] is True
+
+    # Input bounds enforced by Pydantic
+    bad_event = client.post(
+        "/api/internal/session/s1/event",
+        json={"event_type": "", "payload": {}, "turn_id": -1},
+        headers=op_headers,
+    )
+    assert bad_event.status_code == 422
+
+    ov = client.get("/api/overview", headers={"Origin": "http://localhost:5173"})
+    assert ov.status_code == 200
+    assert ov.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    assert ov.json()["metrics"]["false_confirmations"] == 0
+
+    blocked_cors = client.get("/api/overview", headers={"Origin": "https://evil.example.com"})
+    assert blocked_cors.headers.get("access-control-allow-origin") is None
+
+    assert client.post("/api/demo/reset", headers=op_headers).status_code == 200
+
+    for sp in ("deepgram", "sarvam"):
+        assert build_stt(sp) is not None
+        assert build_tts(sp) is not None
+        _, th = build_vad_and_turn_handling(sp)
+        assert th["interruption"]["resume_false_interruption"] is True
+        assert th["preemptive_generation"]["enabled"] is False
+    assert build_llm("google") is not None
+    assert build_llm("sarvam") is not None
+
+
+def test_optional_sarvam_graceful_fallback(monkeypatch: pytest.MonkeyPatch):
+    """Verify SPEECH_PROVIDER=sarvam and LLM_PROVIDER=sarvam degrade cleanly if SARVAM_API_KEY is absent."""
+    from agent.providers import (
+        build_llm,
+        build_stt,
+        build_tts,
+        build_vad_and_turn_handling,
+        get_provider_status,
+        resolve_effective_providers,
+    )
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test")
+    monkeypatch.setenv("GOOGLE_API_KEY", "g-test")
+    monkeypatch.setenv("SPEECH_PROVIDER", "sarvam")
+    monkeypatch.setenv("LLM_PROVIDER", "sarvam")
+
+    for missing_val in ("", "your_sarvam_api_key"):
+        if missing_val:
+            monkeypatch.setenv("SARVAM_API_KEY", missing_val)
+        else:
+            monkeypatch.delenv("SARVAM_API_KEY", raising=False)
+
+        eff_speech, eff_llm = resolve_effective_providers()
+        assert eff_speech == "deepgram"
+        assert eff_llm == "google"
+        assert get_provider_status()["sarvam_configured"] is False
+        assert type(build_stt()).__name__ == "STT"
+        assert type(build_tts()).__name__ == "TTS"
+        assert type(build_llm()).__name__ == "LLM"
+        vad_inst, th = build_vad_and_turn_handling()
+        assert vad_inst is not None
+        assert th["preemptive_generation"]["enabled"] is False
+
+
+def test_env_example_has_placeholders_only():
+    """Verify .env.example keeps placeholder values only and .gitignore ignores .env."""
+    root = Path(__file__).resolve().parent.parent
+    example_txt = (root / ".env.example").read_text(encoding="utf-8")
+    for expected_placeholder in (
+        "LIVEKIT_URL=wss://your-project.livekit.cloud",
+        "LIVEKIT_API_KEY=your_livekit_api_key",
+        "LIVEKIT_API_SECRET=your_livekit_api_secret",
+        "DEEPGRAM_API_KEY=your_deepgram_api_key",
+        "GOOGLE_API_KEY=your_google_ai_studio_api_key",
+        "SARVAM_API_KEY=your_sarvam_api_key",
+    ):
+        assert expected_placeholder in example_txt
+
+    gitignore_txt = (root / ".gitignore").read_text(encoding="utf-8")
+    assert ".env" in gitignore_txt
+
+

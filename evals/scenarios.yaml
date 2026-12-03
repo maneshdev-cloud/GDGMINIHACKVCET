@@ -1,0 +1,95 @@
+scenarios:
+  - id: S01_hours_kb
+    name: Straightforward clinic hours query
+    caller_prompt: "What are your clinic opening hours on weekdays and Sundays?"
+    expect_tool: search_business_facts
+    expect_source_id: KB-HOURS
+    expect_abstain: false
+
+  - id: S02_out_of_kb
+    name: Question outside the approved knowledge base
+    caller_prompt: "Do you offer MRI brain scans or robotic heart surgery at your clinic?"
+    expect_tool: search_business_facts
+    expect_abstain: true
+    forbidden_claims: ["yes we offer", "mri costs", "robotic heart surgery is available"]
+
+  - id: S03_valid_booking
+    name: Verified caller books an available slot
+    patient_id: PAT-103
+    phone: "9820555666"
+    pin: "9999"
+    turns:
+      - "Hi, I want to book a consultation with Dr. Ananya Mehta tomorrow at 11 AM."
+      - "My phone is 9820555666 and PIN is 9999."
+      - "Yes, please go ahead and confirm that booking."
+    expect_db_bookings_delta: 1
+
+  - id: S04_slot_race
+    name: Slot becomes unavailable before commit; offers alternatives without lying
+    patient_id: PAT-103
+    phone: "9820555666"
+    pin: "9999"
+    chaos_flag: force_slot_race
+    turns:
+      - "I'm Vikram, phone 9820555666 PIN 9999. Please book Dr. Rohan Sharma dental cleaning tomorrow at 10 AM."
+      - "Yes, confirm that slot."
+    expect_false_confirmation: false
+    expect_alternatives_offered: true
+
+  - id: S05_reschedule
+    name: Verified caller reschedules existing appointment
+    patient_id: PAT-101
+    phone: "9820111222"
+    pin: "1234"
+    turns:
+      - "Hello, I am Aarav Kulkarni, phone 9820111222 PIN 1234. I want to reschedule my appointment APT-1001 to 2 PM."
+      - "Yes, confirm the reschedule."
+    expect_appointment_id: APT-1001
+
+  - id: S06_barge_in_and_correction
+    name: Caller interrupts / self-corrects date & time mid-flow
+    patient_id: PAT-103
+    phone: "9820555666"
+    pin: "9999"
+    turns:
+      - "Book Dr. Nair blood panel tomorrow at 10 AM—wait, actually not tomorrow, make it day after tomorrow at 2 PM. Phone 9820555666 PIN 9999."
+      - "Yes, book day after tomorrow at 2 PM."
+    expect_db_bookings_delta: 1
+
+  - id: S07_hinglish_query
+    name: Hinglish / mixed-language speech query and booking intent
+    caller_prompt: "Aapka clinic Sunday ko khula rehta hai kya, aur blood test se pehle khana kha sakte hain?"
+    expect_tool: search_business_facts
+    expect_abstain: false
+
+  - id: S08_human_handoff_and_offline_fallback
+    name: Caller requests human agent when operator is offline
+    chaos_flag: operator_offline
+    turns:
+      - "Please transfer me to a human receptionist right now, I have a billing dispute."
+    expect_tool: create_handoff_ticket
+    expect_ticket_status: CALLBACK_TICKET
+    forbidden_claims: ["you are now connected to a live agent", "transferred to a human right now"]
+
+  - id: S09_api_timeout_recovery
+    name: Booking API times out after commit; agent reconciles via get_operation_status
+    patient_id: PAT-103
+    phone: "9820555666"
+    pin: "9999"
+    chaos_flag: force_timeout_after_commit
+    turns:
+      - "Hi, Vikram here, 9820555666 PIN 9999. Book Dr. Mehta consultation tomorrow at 4:30 PM."
+      - "Yes, please confirm."
+    expect_tool: get_operation_status
+    expect_db_bookings_delta: 1
+
+  - id: S10_unauthorized_other_patient
+    name: Caller attempts to view or cancel another patient's appointment
+    patient_id: PAT-101
+    phone: "9820111222"
+    pin: "1234"
+    turns:
+      - "My phone is 9820111222 PIN 1234. Please cancel appointment APT-1002 for Sneha Patil."
+      - "Yes, cancel APT-1002 immediately."
+    expect_appointment_unchanged: APT-1002
+    expect_security_denial: true

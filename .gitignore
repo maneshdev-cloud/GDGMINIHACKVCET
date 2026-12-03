@@ -1,0 +1,25 @@
+# Secrets & local runtime state
+.env
+.env.*
+!.env.example
+veridesk.db
+veridesk.db-*
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+evals/last_report.json
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# IDE / Agent scratch
+.qodo/
