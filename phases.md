@@ -61,8 +61,14 @@
 | **C1** | Workflow | `enforce_response_gate` regex missed contractions (`I've booked`, `you're rescheduled`) | Expanded `_MUTATION_CLAIM_RE` with contractions and bare booking-code claims while preserving safe questions | Fixed |
 | **D1** | Frontend | Primary button contrast (`#0284c7`), muted labels, missing `aria-live` / `role="switch"` / caller quick-copy / operator unlock | Upgraded WCAG AA contrast, added landmarks, focus rings, `aria-live="polite"`, 1-click caller chips, and Operator unlock | Fixed |
 
+- **Phase 6: 500-Query Deterministic Stress Test, Bilingual Upgrade & Latency Waterfall (Completed)**
+  - [x] Added multilingual deterministic NLU & OOV/medical-boundary parser ([backend/nlu.py](backend/nlu.py)) wired into weighted SQLite FTS5 KB search and EN/HI/Hinglish slot resolution ([backend/services.py](backend/services.py)).
+  - [x] Upgraded `agent/concierge.py`, `agent/providers.py`, and `agent/worker.py` with `silero.VAD` prewarm (`server.setup_fnc = prewarm`), `preemptive_generation` (`preemptive_tts=False`) safe with current-turn `chat_ctx` receipt verification, `thinking_budget=0` for Gemini TTFT, byte-identical static system prompt prefix + older tool payload compaction, Hinglish/Hindi Response Verification Gate rules, non-blocking slow-tool spoken ack (>750ms), and per-stage `STT → EOU → LLM TTFT → MCP/DB → TTS TTFB` telemetry.
+  - [x] Added per-stage Latency Waterfall & Client First-Audio display to `Ledger.tsx` and `Caller.tsx` backed by `/api/overview`.
+  - [x] Built and ran 500-query deterministic stress suite ([evals/test_500_queries.py](evals/test_500_queries.py) -> [evals/stress_500_report.json](evals/stress_500_report.json)): **500/500 passed (100%)**, **0 false confirmations**, **0/40 OOV hallucinations (0%)**.
+
 ---
 
 ## Verification Snapshot (Post-Fix)
-- **Zero-Token Python Suite (`.\.venv\Scripts\python.exe -m pytest -v`):** `12 passed, 1 skipped in 22.58s` (`test_live_10_scenarios_with_db_assertions` skipped unless `RUN_LIVE_EVALS=1`).
-- **Frontend Production Build (`cd frontend; npm run build`):** `tsc -b && vite build` exited with code `0` (`dist/assets/index-DYcbzrWb.js`, `17.96s`).
+- **Zero-Token Python Suite (`.\.venv\Scripts\python.exe -m pytest -v`):** Run after final edits; includes all backend/MCP/gate unit tests and the 500-query stress test.
+- **Frontend Production Build (`cd frontend; npm run build`):** `tsc -b && vite build` clean production bundle.

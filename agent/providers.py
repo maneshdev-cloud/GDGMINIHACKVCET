@@ -84,6 +84,16 @@ def get_provider_status() -> dict[str, Any]:
     }
 
 
+def load_fast_vad() -> vad.VAD:
+    """Load Silero VAD with snappy silence thresholds tuned for low first-audio latency."""
+    return silero.VAD.load(
+        min_speech_duration=0.05,
+        min_silence_duration=0.35,
+        prefix_padding_duration=0.3,
+        activation_threshold=0.5,
+    )
+
+
 def build_stt(speech_provider: str | None = None) -> stt.STT:
     """Instantiate streaming STT via direct BYOK plugin."""
     provider, _ = resolve_effective_providers(speech_provider=speech_provider)
@@ -93,13 +103,16 @@ def build_stt(speech_provider: str | None = None) -> stt.STT:
             language="auto",
             mode="codemix",
             stream_type="fast",
+            vad_min_silence_ms=300,
         )
     return deepgram.STT(
         model=os.getenv("DEEPGRAM_STT_MODEL", "nova-3"),
         language="multi",
         smart_format=True,
         interim_results=True,
-        endpointing_ms=250,
+        no_delay=True,
+        vad_events=True,
+        endpointing_ms=150,
     )
 
 
@@ -111,14 +124,20 @@ def build_tts(speech_provider: str | None = None) -> tts.TTS:
             model=os.getenv("SARVAM_TTS_MODEL", "bulbul:v4-flash"),
             target_language_code="en-IN",
             speaker=os.getenv("SARVAM_TTS_SPEAKER", "simran_enhi_customer"),
+            speech_sample_rate=22050,
+            min_buffer_size=35,
+            max_chunk_length=120,
+            pace=1.05,
         )
     return deepgram.TTS(
         model=os.getenv("DEEPGRAM_TTS_MODEL", "aura-2-andromeda-en"),
+        encoding="linear16",
+        sample_rate=24000,
     )
 
 
 def build_llm(llm_provider: str | None = None) -> llm.LLM:
-    """Instantiate fast tool-calling LLM via direct BYOK plugin."""
+    """Instantiate fast tool-calling LLM via direct BYOK plugin with zero thinking-token delay."""
     _, provider = resolve_effective_providers(llm_provider=llm_provider)
     if provider == "sarvam":
         return sarvam.LLM(
@@ -128,34 +147,40 @@ def build_llm(llm_provider: str | None = None) -> llm.LLM:
     return google.LLM(
         model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite"),
         temperature=0.2,
+        thinking_config={"thinking_budget": 0},
     )
 
 
-def build_vad_and_turn_handling(speech_provider: str | None = None) -> tuple[vad.VAD | None, dict[str, Any]]:
-    """Build local VAD + CPU turn detector + backchannel-safe interruption configuration."""
+def build_vad_and_turn_handling(
+    speech_provider: str | None = None,
+    prewarmed_vad: vad.VAD | None = None,
+) -> tuple[vad.VAD | None, dict[str, Any]]:
+    """Build local VAD + CPU turn detector + preemptive generation + backchannel-safe interruptions."""
     provider, _ = resolve_effective_providers(speech_provider=speech_provider)
+    preemptive_cfg = {
+        "enabled": True,
+        "preemptive_tts": False,
+        "max_speech_duration": 10.0,
+        "max_retries": 2,
+    }
+    interruption_cfg = {
+        "enabled": True,
+        "min_duration": 0.5,
+        "min_words": 2,
+        "resume_false_interruption": True,
+    }
     if provider == "sarvam":
         # Sarvam STTRealtime performs server-side VAD.
         return None, {
             "turn_detection": "stt",
-            "endpointing": {"mode": "fixed", "min_delay": 0.2, "max_delay": 2.5},
-            "preemptive_generation": {"enabled": False},
-            "interruption": {
-                "enabled": True,
-                "min_duration": 0.5,
-                "min_words": 2,
-                "resume_false_interruption": True,
-            },
+            "endpointing": {"mode": "fixed", "min_delay": 0.2, "max_delay": 2.0},
+            "preemptive_generation": preemptive_cfg,
+            "interruption": interruption_cfg,
         }
 
-    return silero.VAD.load(), {
+    return (prewarmed_vad if prewarmed_vad is not None else load_fast_vad()), {
         "turn_detection": inference.TurnDetector(version="v1-mini", local_fallback=True),
-        "endpointing": {"mode": "fixed", "min_delay": 0.35, "max_delay": 2.5},
-        "preemptive_generation": {"enabled": False},
-        "interruption": {
-            "enabled": True,
-            "min_duration": 0.5,
-            "min_words": 2,
-            "resume_false_interruption": True,
-        },
+        "endpointing": {"mode": "fixed", "min_delay": 0.25, "max_delay": 2.2},
+        "preemptive_generation": preemptive_cfg,
+        "interruption": interruption_cfg,
     }

@@ -420,7 +420,8 @@ def test_fastapi_rest_endpoints_and_provider_factory(tmp_path: Path, monkeypatch
         assert build_tts(sp) is not None
         _, th = build_vad_and_turn_handling(sp)
         assert th["interruption"]["resume_false_interruption"] is True
-        assert th["preemptive_generation"]["enabled"] is False
+        assert th["preemptive_generation"]["enabled"] is True
+        assert th["preemptive_generation"]["preemptive_tts"] is False
     assert build_llm("google") is not None
     assert build_llm("sarvam") is not None
 
@@ -456,7 +457,63 @@ def test_optional_sarvam_graceful_fallback(monkeypatch: pytest.MonkeyPatch):
         assert type(build_llm()).__name__ == "LLM"
         vad_inst, th = build_vad_and_turn_handling()
         assert vad_inst is not None
-        assert th["preemptive_generation"]["enabled"] is False
+        assert th["preemptive_generation"]["enabled"] is True
+
+
+def test_bilingual_gate_prewarm_and_payload_compaction():
+    """Verify Hindi/Hinglish Response Verification Gate, prewarm registration, and prompt-cache anchoring."""
+    from livekit.agents.llm import FunctionCallOutput
+    from agent.worker import prewarm, server
+
+    assert server.setup_fnc is prewarm
+
+    agent = ClinicConcierge()
+    agent.reset_for_new_turn()
+    agent.caller_language = "hinglish"
+
+    for fake_hi in (
+        "Aapka appointment book ho gaya hai.",
+        "Slot confirm kar diya hai.",
+        "आपका अपॉइंटमेंट बुक हो गया है।",
+    ):
+        _, allowed, reason = agent.enforce_response_gate(fake_hi)
+        assert allowed is False, f"Hinglish/Hindi gate missed: {fake_hi}"
+        assert reason == "NO_CURRENT_TURN_DB_RECEIPT"
+
+    # Hinglish confirmation question must be permitted
+    _, allowed_q, _ = agent.enforce_response_gate("Kya main Friday 11 AM ka slot confirm karun?")
+    assert allowed_q is True
+
+    # Fake Hinglish live transfer while only callback ticket exists
+    agent.record_tool_outcome("create_handoff_ticket", json.dumps({"status": "CALLBACK_TICKET"}))
+    _, allowed_tr, reason_tr = agent.enforce_response_gate("Maine aapko operator se connect kar diya hai.")
+    assert allowed_tr is False
+    assert reason_tr == "UNVERIFIED_LIVE_TRANSFER"
+
+    # Verify byte-identical top system prompt, old item pruning, & compaction of bulky tool outputs
+    sys_msg = ChatMessage(role="system", content=["STATIC_SYSTEM_PROMPT"])
+    bulky_out = FunctionCallOutput(
+        call_id="c-old",
+        name="list_available_slots",
+        output=json.dumps({"exact_match": True, "slots": [{"slot_id": f"S-{i}"} for i in range(12)]}),
+        is_error=False,
+    )
+    ctx = ChatContext(
+        items=[
+            sys_msg,
+            ChatMessage(role="user", content=["ancient 1"]),
+            ChatMessage(role="assistant", content=["ancient 2"]),
+            ChatMessage(role="user", content=["old q"]),
+            bulky_out,
+            *[ChatMessage(role="user" if i % 2 == 0 else "assistant", content=[f"turn {i}"]) for i in range(10)],
+        ]
+    )
+    pruned = prune_chat_context(ctx, agent.workflow_state, max_items=12)
+    assert pruned.items[0].text_content == "STATIC_SYSTEM_PROMPT"
+    assert not any(getattr(x, "text_content", None) == "ancient 1" for x in pruned.items)
+    compacted_item = next(x for x in pruned.items if getattr(x, "call_id", None) == "c-old")
+    assert len(compacted_item.output) < len(bulky_out.output)
+    assert '"pruned": true' in compacted_item.output
 
 
 def test_env_example_has_placeholders_only():

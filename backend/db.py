@@ -9,7 +9,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -24,8 +24,24 @@ def now_ist_iso() -> str:
 
 
 def get_db_path() -> str:
-    """Resolve the SQLite database path from environment."""
+    """Resolve the database path/DSN from environment (supports VERIDESK_DB_PATH or DATABASE_URL)."""
+    db_url = os.getenv("DATABASE_URL", "").strip()
+    if db_url.startswith("sqlite:///"):
+        return db_url[len("sqlite:///"):]
     return os.getenv("VERIDESK_DB_PATH", "veridesk.db")
+
+
+def get_clinic_profile() -> dict[str, Any]:
+    """Load optional custom clinic domain config JSON, falling back to default Apex Care synthetic seed."""
+    profile_path = os.getenv("CLINIC_PROFILE_PATH", "").strip()
+    if profile_path and Path(profile_path).is_file():
+        return json.loads(Path(profile_path).read_text(encoding="utf-8"))
+    return {
+        "name": os.getenv("CLINIC_NAME", "Apex Care Clinic Vasai"),
+        "patients": SEED_PATIENTS,
+        "doctors": SEED_DOCTORS,
+        "kb_facts": SEED_KB_FACTS,
+    }
 
 
 def get_connection(db_path: str | None = None) -> sqlite3.Connection:
@@ -43,16 +59,29 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA cache_size=-8000;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
     return conn
 
 
-_TX_LOCK = threading.RLock()
+_CONN_LOCKS_GUARD = threading.Lock()
+_CONN_LOCKS: dict[int, threading.RLock] = {}
+
+
+def _lock_for(conn: sqlite3.Connection) -> threading.RLock:
+    cid = id(conn)
+    with _CONN_LOCKS_GUARD:
+        lock = _CONN_LOCKS.get(cid)
+        if lock is None:
+            lock = threading.RLock()
+            _CONN_LOCKS[cid] = lock
+        return lock
 
 
 @contextmanager
 def immediate_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Run a thread-serialized atomic SQLite write transaction using BEGIN IMMEDIATE."""
-    with _TX_LOCK:
+    """Run a per-connection thread-serialized atomic SQLite write transaction using BEGIN IMMEDIATE."""
+    with _lock_for(conn):
         conn.execute("BEGIN IMMEDIATE;")
         try:
             yield conn
@@ -200,6 +229,11 @@ CREATE TABLE IF NOT EXISTS improvement_proposals (
     previous_snapshot_json TEXT NOT NULL,
     reviewed_at TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_slots_status_start ON slots(status, start_iso);
+CREATE INDEX IF NOT EXISTS idx_slots_doc_status ON slots(doctor_id, status, start_iso);
+CREATE INDEX IF NOT EXISTS idx_appts_patient_status ON appointments(patient_id, status);
+CREATE INDEX IF NOT EXISTS idx_events_session_id ON call_events(session_token, id);
 """
 
 
@@ -330,14 +364,18 @@ def init_db(db_path: str | None = None, reset: bool = False) -> sqlite3.Connecti
 
     existing_patients = conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
     if existing_patients == 0:
+        profile = get_clinic_profile()
+        patients = [tuple(p) for p in profile.get("patients", SEED_PATIENTS)]
+        doctors = [tuple(d) for d in profile.get("doctors", SEED_DOCTORS)]
+        kb_facts = [tuple(f) for f in profile.get("kb_facts", SEED_KB_FACTS)]
         with immediate_tx(conn):
             conn.executemany(
                 "INSERT INTO patients (id, name, phone, pin, dob) VALUES (?, ?, ?, ?, ?)",
-                SEED_PATIENTS,
+                patients,
             )
             conn.executemany(
                 "INSERT INTO doctors (id, name, specialty, default_service, fee_inr) VALUES (?, ?, ?, ?, ?)",
-                SEED_DOCTORS,
+                doctors,
             )
             slots = _build_seed_slots()
             conn.executemany(
@@ -360,7 +398,7 @@ def init_db(db_path: str | None = None, reset: bool = False) -> sqlite3.Connecti
                     ("APT-1002", "PAT-102", "DOC-SHARMA", prebooked_sharma, "Dental Cleaning", "Annual cleaning", now, now),
                 ],
             )
-            for source_id, category, title, content in SEED_KB_FACTS:
+            for source_id, category, title, content in kb_facts:
                 conn.execute(
                     "INSERT INTO kb_facts (source_id, category, title, content, active, version) VALUES (?, ?, ?, ?, 1, 'v1')",
                     (source_id, category, title, content),

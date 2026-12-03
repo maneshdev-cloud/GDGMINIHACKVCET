@@ -50,12 +50,23 @@ export interface ChaosState {
   operator_offline: boolean;
 }
 
+export interface LatencyWaterfall {
+  turn_ms?: number | null;
+  stt_ms?: number | null;
+  eou_ms?: number | null;
+  llm_ttft_ms?: number | null;
+  mcp_db_ms?: number | null;
+  tts_ttfb_ms?: number | null;
+  prompt_cached_tokens?: number | null;
+}
+
 export interface OverviewMetrics {
   total_calls: number;
   resolved_calls: number;
   false_confirmations: number;
   p50_latency_ms: number | null;
   p95_latency_ms: number | null;
+  latest_waterfall?: LatencyWaterfall | null;
   total_cost_usd: number;
   cost_per_resolved_call_usd: number | null;
 }

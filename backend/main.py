@@ -168,7 +168,7 @@ class _MCPBridgeASGI:
         headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
         auth = headers.get("authorization", "")
         token = auth.split(" ", 1)[1].strip() if auth.lower().startswith("bearer ") else ""
-        if not token:
+        if not token or len(token) > 128 or any(ch.isspace() for ch in token):
             resp = JSONResponse({"error": "Authorization Bearer session_token required"}, status_code=401)
             await resp(scope, receive, send)
             return
@@ -390,17 +390,19 @@ def overview() -> dict[str, Any]:
     total_cost = round(sum(float(s["total_cost_usd"] or 0.0) for s in sessions), 6)
     cost_per_resolved = round(total_cost / resolved_calls, 6) if resolved_calls > 0 else None
 
-    # Compute P50 / P95 across recorded turn latency events
+    # Compute P50 / P95 across recorded turn latency events + extract latest per-stage waterfall
     lat_rows = conn.execute(
-        "SELECT payload_json FROM call_events WHERE event_type = 'latency'"
+        "SELECT payload_json FROM call_events WHERE event_type = 'latency' ORDER BY id ASC"
     ).fetchall()
+    parsed_lats = [json.loads(r["payload_json"]) for r in lat_rows]
     latencies = sorted(
-        float(json.loads(r["payload_json"]).get("turn_ms", 0.0))
-        for r in lat_rows
-        if json.loads(r["payload_json"]).get("turn_ms") is not None
+        float(p.get("turn_ms", 0.0))
+        for p in parsed_lats
+        if p.get("turn_ms") is not None
     )
     p50 = round(latencies[len(latencies) // 2], 1) if latencies else None
     p95 = round(latencies[min(len(latencies) - 1, int(0.95 * (len(latencies) - 1)))], 1) if latencies else None
+    latest_waterfall = parsed_lats[-1] if parsed_lats else None
 
     false_conf_row = conn.execute(
         "SELECT COUNT(*) FROM call_events WHERE event_type = 'verification_gate' AND json_extract(payload_json, '$.allowed') = 0"
@@ -457,6 +459,7 @@ def overview() -> dict[str, Any]:
             "blocked_unverified_claims": blocked_claims,
             "p50_latency_ms": p50,
             "p95_latency_ms": p95,
+            "latest_waterfall": latest_waterfall,
             "total_cost_usd": total_cost,
             "cost_per_resolved_call_usd": cost_per_resolved,
         },

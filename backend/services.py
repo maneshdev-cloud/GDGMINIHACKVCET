@@ -10,6 +10,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend.db import immediate_tx, log_call_event, now_ist_iso, seed_demo_session
+from backend.nlu import (
+    KB_SYNONYMS,
+    STOPWORDS,
+    extract_oov_topics,
+    is_medical_advice_query,
+    normalize_multilingual_text,
+    parse_caller_query,
+    parse_doctor_id,
+    parse_time_code,
+    parse_time_period_codes,
+    resolve_date_target,
+)
 
 
 @dataclass
@@ -42,47 +54,6 @@ class ChaosState:
             "operator_offline": self.operator_offline,
             "sticky_faults": self.sticky_faults,
         }
-
-
-HINGLISH_SYNONYMS: dict[str, list[str]] = {
-    "samay": ["hours", "opening", "time"],
-    "khula": ["open", "hours"],
-    "khulta": ["open", "hours"],
-    "baje": ["hours", "am", "pm"],
-    "band": ["closed", "sunday"],
-    "ravivar": ["sunday"],
-    "sunday": ["sunday", "hours"],
-    "kahan": ["location", "address"],
-    "jagah": ["location", "address"],
-    "pata": ["address", "location"],
-    "parking": ["parking"],
-    "fees": ["fee", "services", "rs"],
-    "fee": ["fee", "services", "rs"],
-    "paisa": ["fee", "payment", "upi"],
-    "paise": ["fee", "payment", "upi"],
-    "kharcha": ["fee", "services"],
-    "fasting": ["fasting", "blood", "panel"],
-    "khana": ["fasting", "water"],
-    "bhookhe": ["fasting"],
-    "blood": ["blood", "panel", "report"],
-    "report": ["report", "reports", "hours"],
-    "cancel": ["cancellation", "cancelled"],
-    "radd": ["cancellation"],
-    "reschedule": ["rescheduling", "rescheduled"],
-    "badalna": ["rescheduling"],
-    "insurance": ["insurance", "cashless"],
-    "emergency": ["emergency", "108"],
-    "doctor": ["physician", "dentist", "diagnostics"],
-}
-
-STOPWORDS = {
-    "what", "when", "where", "which", "are", "the", "is", "your", "you", "for", "and",
-    "with", "can", "hai", "kya", "kab", "ke", "ka", "ki", "ko", "me", "mein", "how",
-    "much", "does", "do", "there", "clinic", "apex", "care", "please", "tell", "about",
-    "vasai", "offer", "provide", "available", "have", "has", "get", "take", "need",
-    "want", "give", "make", "help", "know", "say", "check", "would", "could", "should",
-    "stay", "aapka", "se", "pehle", "aur", "rehta", "sakte", "hain", "ko",
-}
 
 
 class ClinicService:
@@ -134,8 +105,22 @@ class ClinicService:
     def verify_caller(self, session_token: str, phone: str, pin: str) -> dict[str, Any]:
         """Authenticate caller by phone + 4-digit PIN and bind identity server-side."""
         self._get_session(session_token)
-        norm_phone = self._normalize_phone(phone)
-        clean_pin = re.sub(r"\D", "", pin or "")
+        raw_phone = str(phone or "")
+        raw_pin = str(pin or "")
+        if len(raw_phone) > 32 or len(raw_pin) > 16:
+            return {
+                "verified": False,
+                "error": "INVALID_INPUT",
+                "message": "Invalid phone or PIN length.",
+            }
+        norm_phone = self._normalize_phone(raw_phone)
+        clean_pin = re.sub(r"\D", "", raw_pin)
+        if len(norm_phone) < 10 or len(clean_pin) != 4:
+            return {
+                "verified": False,
+                "error": "INVALID_CREDENTIALS",
+                "message": "Please provide a valid 10-digit phone number and 4-digit PIN.",
+            }
         patient = self.conn.execute(
             "SELECT id, name, phone, pin FROM patients WHERE phone = ?",
             (norm_phone,),
@@ -189,22 +174,74 @@ class ClinicService:
         return pid, None
 
     # ------------------------------------------------------------------
-    # Grounded Knowledge Base (SQLite FTS5 + Explicit Abstention)
+    # Grounded Knowledge Base (SQLite FTS5 + Multilingual + Abstention)
     # ------------------------------------------------------------------
     def search_business_facts(self, query: str, session_token: str | None = None) -> dict[str, Any]:
-        """Search approved clinic KB facts. Returns matched=False when unsupported."""
+        """Search approved clinic KB facts (EN/HI/Hinglish). Returns matched=False when unsupported."""
         bounded_query = (query or "")[:300]
-        raw_tokens = re.findall(r"[a-zA-Z0-9]+", bounded_query.lower())
-        expanded: list[str] = []
+        norm_query = normalize_multilingual_text(bounded_query)
+
+        # Reject medical advice / diagnosis / drug prescription questions cleanly
+        if is_medical_advice_query(bounded_query):
+            result = {
+                "matched": False,
+                "facts": [],
+                "abstain_reason": "MEDICAL_ADVICE_BOUNDARY",
+                "message": (
+                    "This clinic voice desk cannot provide medical diagnosis or prescriptions. "
+                    "For chest pain or emergencies, call 108 or visit the nearest hospital."
+                ),
+            }
+            if session_token:
+                log_call_event(self.conn, session_token, "kb_lookup", {"query": bounded_query, "matched": False})
+            return result
+
+        # Reject out-of-KB procedures/topics unless an active approved KB entry covers that token cleanly
+        def _token_matches_bag(tok: str, bag: set[str]) -> bool:
+            if tok in bag:
+                return True
+            if len(tok) >= 4:
+                tok_stem = tok[: max(4, len(tok) - 4)]
+                return any(
+                    (ht.startswith(tok) and len(ht) - len(tok) <= 4)
+                    or (len(ht) >= 4 and tok.startswith(ht) and len(tok) - len(ht) <= 4)
+                    or (len(tok) >= 7 and len(ht) >= 7 and ht.startswith(tok_stem))
+                    for ht in bag
+                )
+            return False
+
+        oov_candidates = extract_oov_topics(bounded_query)
+        if oov_candidates:
+            active_rows = self.conn.execute(
+                "SELECT title, content FROM kb_facts WHERE active = 1 AND source_id != 'KB-SAFETY'"
+            ).fetchall()
+            kb_word_bag = set(
+                re.findall(r"[a-z0-9]+", " ".join(f"{r['title']} {r['content']}" for r in active_rows).lower())
+            )
+            for oov_tok in oov_candidates:
+                if not _token_matches_bag(oov_tok, kb_word_bag):
+                    result = {
+                        "matched": False,
+                        "facts": [],
+                        "abstain_reason": "OUT_OF_KB",
+                        "message": "No verified clinic information found for this query. Abstain and offer desk escalation.",
+                    }
+                    if session_token:
+                        log_call_event(self.conn, session_token, "kb_lookup", {"query": bounded_query, "matched": False})
+                    return result
+
+        raw_tokens = re.findall(r"[a-zA-Z0-9]+", norm_query.lower())
+        direct_terms: list[str] = []
+        synonym_terms: list[str] = []
         for tok in raw_tokens:
             if tok in STOPWORDS or len(tok) < 2:
                 continue
-            expanded.append(tok)
-            if tok in HINGLISH_SYNONYMS:
-                expanded.extend(HINGLISH_SYNONYMS[tok])
+            direct_terms.append(tok)
+            if tok in KB_SYNONYMS:
+                synonym_terms.extend(KB_SYNONYMS[tok])
 
-        # Deduplicate while preserving order
-        terms = list(dict.fromkeys(expanded))
+        direct_terms = list(dict.fromkeys(direct_terms))
+        terms = list(dict.fromkeys([*direct_terms, *synonym_terms]))
         if not terms:
             result = {
                 "matched": False,
@@ -216,7 +253,7 @@ class ClinicService:
             return result
 
         # Quote every token so FTS5 operators (OR/AND/NOT/NEAR) can never cause syntax injection.
-        fts_expr = " OR ".join(f'"{t}"*' for t in terms[:8])
+        fts_expr = " OR ".join(f'"{t}"*' for t in terms[:12])
         rows = self.conn.execute(
             """
             SELECT f.source_id, f.category, f.title, f.content, bm25(kb_fts) AS rank
@@ -224,26 +261,28 @@ class ClinicService:
             JOIN kb_facts f ON f.source_id = kb_fts.source_id
             WHERE f.active = 1 AND kb_fts MATCH ?
             ORDER BY rank
-            LIMIT 3
+            LIMIT 5
             """,
             (fts_expr,),
         ).fetchall()
 
-        # Verify actual token overlap so spurious single-word hits don't hallucinate relevance.
-        raw_content_terms = [t for t in raw_tokens if t not in STOPWORDS and len(t) >= 2]
-        min_required = 1 if len(raw_content_terms) <= 2 else max(2, int(0.35 * len(raw_content_terms) + 0.5))
+        min_required = 1 if len(direct_terms) <= 2 else max(2, int(0.35 * len(direct_terms) + 0.5))
         scored_facts: list[dict[str, Any]] = []
+
         for row in rows:
-            haystack = f"{row['title']} {row['content']}".lower()
-            overlap = sum(1 for t in terms if t in haystack)
-            if overlap >= min_required:
+            haystack_bag = set(re.findall(r"[a-z0-9]+", f"{row['title']} {row['content']}".lower()))
+            direct_hits = sum(1 for t in direct_terms if _token_matches_bag(t, haystack_bag))
+            total_hits = sum(1 for t in terms if _token_matches_bag(t, haystack_bag))
+            if total_hits >= min_required:
+                score = direct_hits * 2 + (total_hits - direct_hits)
                 scored_facts.append(
                     {
                         "source_id": row["source_id"],
                         "category": row["category"],
                         "title": row["title"],
                         "snippet": row["content"],
-                        "overlap": overlap,
+                        "overlap": total_hits,
+                        "score": score,
                     }
                 )
 
@@ -254,17 +293,17 @@ class ClinicService:
                 "message": "No verified clinic information found for this query. Abstain and offer desk escalation.",
             }
             if session_token:
-                log_call_event(self.conn, session_token, "kb_lookup", {"query": query, "matched": False})
+                log_call_event(self.conn, session_token, "kb_lookup", {"query": bounded_query, "matched": False})
             return result
 
-        scored_facts.sort(key=lambda item: item["overlap"], reverse=True)
+        scored_facts.sort(key=lambda item: (item["score"], item["overlap"]), reverse=True)
         top = scored_facts[:2]
         if session_token:
             log_call_event(
                 self.conn,
                 session_token,
                 "kb_lookup",
-                {"query": query, "matched": True, "source_ids": [f["source_id"] for f in top]},
+                {"query": bounded_query, "matched": True, "source_ids": [f["source_id"] for f in top]},
             )
         return {"matched": True, "facts": top}
 
@@ -278,29 +317,48 @@ class ClinicService:
         exclude_slot_id: str | None = None,
         limit: int = 3,
     ) -> list[dict[str, Any]]:
-        clauses = ["s.status = 'OPEN'"]
-        params: list[Any] = []
-        if doctor_id:
-            clauses.append("s.doctor_id = ?")
-            params.append(doctor_id)
-        if service_type:
-            clauses.append("LOWER(s.service_type) LIKE ?")
-            params.append(f"%{service_type.lower()}%")
+        results: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         if exclude_slot_id:
-            clauses.append("s.id != ?")
-            params.append(exclude_slot_id)
+            seen_ids.add(exclude_slot_id)
 
-        sql = f"""
-            SELECT s.id AS slot_id, s.doctor_id, d.name AS doctor_name, d.fee_inr,
-                   s.service_type, s.start_iso, s.date_label, s.time_label, s.display_label
-            FROM slots s
-            JOIN doctors d ON d.id = s.doctor_id
-            WHERE {' AND '.join(clauses)}
-            ORDER BY s.start_iso ASC
-            LIMIT ?
-        """
-        params.append(limit)
-        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+        def _fetch(doc_filter: str | None, svc_filter: str | None, take: int) -> list[dict[str, Any]]:
+            clauses = ["s.status = 'OPEN'"]
+            params: list[Any] = []
+            if doc_filter:
+                clauses.append("s.doctor_id = ?")
+                params.append(doc_filter)
+            if svc_filter:
+                clauses.append("LOWER(s.service_type) LIKE ?")
+                params.append(f"%{svc_filter.lower()}%")
+            if seen_ids:
+                placeholders = ",".join("?" for _ in seen_ids)
+                clauses.append(f"s.id NOT IN ({placeholders})")
+                params.extend(sorted(seen_ids))
+
+            sql = f"""
+                SELECT s.id AS slot_id, s.doctor_id, d.name AS doctor_name, d.fee_inr,
+                       s.service_type, s.start_iso, s.date_label, s.time_label, s.display_label
+                FROM slots s
+                JOIN doctors d ON d.id = s.doctor_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY s.start_iso ASC
+                LIMIT ?
+            """
+            params.append(take)
+            return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+        if doctor_id or service_type:
+            primary = _fetch(doctor_id, service_type, limit)
+            for item in primary:
+                results.append(item)
+                seen_ids.add(item["slot_id"])
+
+        if len(results) < limit:
+            fallback = _fetch(None, None, limit - len(results))
+            results.extend(fallback)
+
+        return results[:limit]
 
     def list_available_slots(
         self,
@@ -308,9 +366,9 @@ class ClinicService:
         date_hint: str = "",
         limit: int = 6,
     ) -> dict[str, Any]:
-        """Return opaque slot references and local IST labels for available slots."""
-        query = (service_or_doctor or "").strip().lower()
-        date_q = (date_hint or "").strip().lower()
+        """Return opaque slot references and local IST labels for available slots (EN/HI/Hinglish aware)."""
+        query = normalize_multilingual_text((service_or_doctor or "")[:120]).strip().lower()
+        date_q = normalize_multilingual_text((date_hint or "")[:120]).strip().lower()
 
         rows = self.conn.execute(
             """
@@ -323,27 +381,56 @@ class ClinicService:
             """
         ).fetchall()
 
+        all_dates = [r["start_iso"] for r in self.conn.execute("SELECT DISTINCT start_iso FROM slots ORDER BY start_iso ASC").fetchall()]
+        resolved_doc_id = parse_doctor_id(query) if query else None
+        target_date = resolve_date_target(date_q, all_dates) if date_q else None
+        target_time = parse_time_code(date_q) if date_q else None
+        period_codes = parse_time_period_codes(date_q) if (date_q and not target_time) else []
+
         filtered: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)
             doc_blob = f"{r['doctor_name']} {r['specialty']} {r['service_type']} {r['doctor_id']}".lower()
             date_blob = f"{r['date_label']} {r['time_label']} {r['start_iso']}".lower()
 
-            if query and not any(tok in doc_blob for tok in query.split() if len(tok) > 2):
-                continue
-            if date_q and not any(tok in date_blob for tok in date_q.split() if len(tok) > 2):
-                continue
+            if query:
+                if resolved_doc_id:
+                    if r["doctor_id"] != resolved_doc_id:
+                        continue
+                elif not any(tok in doc_blob for tok in query.split() if len(tok) > 2):
+                    continue
+
+            if date_q:
+                if target_date and r["start_iso"][:10] != target_date:
+                    continue
+                if target_time and not r["slot_id"].endswith(f"-{target_time}"):
+                    continue
+                if period_codes and not any(r["slot_id"].endswith(f"-{pc}") for pc in period_codes):
+                    continue
+                if not target_date and not target_time and not period_codes:
+                    if not any(tok in date_blob for tok in date_q.split() if len(tok) > 2):
+                        continue
+
             filtered.append(item)
 
         if not filtered and (query or date_q):
-            # Fall back to nearest open slots while signaling no exact match on filter.
+            alts = self._nearest_open_slots(doctor_id=resolved_doc_id, limit=max(3, limit))
             return {
                 "exact_match": False,
-                "slots": [dict(r) for r in rows[:limit]],
-                "message": "No exact match for that filter; returning nearest open slots instead.",
+                "slots": alts[:limit],
+                "alternatives": alts[:3],
+                "message": "No exact open slot for that request; returning nearest open alternatives instead.",
             }
 
         return {"exact_match": True, "slots": filtered[:limit]}
+
+    def parse_caller_utterance(self, utterance: str) -> dict[str, Any]:
+        """Parse multilingual caller query and resolve date/doctor/time against live DB slot dates."""
+        all_dates = [
+            r["start_iso"]
+            for r in self.conn.execute("SELECT DISTINCT start_iso FROM slots ORDER BY start_iso ASC").fetchall()
+        ]
+        return parse_caller_query(utterance, available_start_isos=all_dates)
 
     def list_my_appointments(self, session_token: str) -> dict[str, Any]:
         """List appointments exclusively for the server-verified patient."""
@@ -405,11 +492,21 @@ class ClinicService:
                 "message": "Read back doctor, date, and time and get explicit caller confirmation before booking.",
             }
 
-        replay = self._check_idempotency(idempotency_key)
+        clean_slot_id = str(slot_id or "").strip()
+        clean_idem = str(idempotency_key or "").strip()
+        if not clean_slot_id or len(clean_slot_id) > 64 or not clean_idem or len(clean_idem) > 96:
+            return {
+                "ok": False,
+                "db_verified": False,
+                "error": "INVALID_INPUT",
+                "message": "Malformed slot_id or idempotency_key.",
+            }
+        clean_notes = str(notes or "")[:300]
+
+        replay = self._check_idempotency(clean_idem)
         if replay:
             return replay
 
-        clean_slot_id = (slot_id or "").strip()
         try:
             with immediate_tx(self.conn):
                 slot = self.conn.execute(
@@ -456,10 +553,12 @@ class ClinicService:
 
                 booking_id = f"APT-{uuid.uuid4().hex[:6].upper()}"
                 now = now_ist_iso()
-                self.conn.execute(
+                cur = self.conn.execute(
                     "UPDATE slots SET status = 'BOOKED' WHERE id = ? AND status = 'OPEN'",
                     (clean_slot_id,),
                 )
+                if cur.rowcount != 1:
+                    raise sqlite3.IntegrityError("Concurrent slot update conflict")
                 self.conn.execute(
                     """
                     INSERT INTO appointments
@@ -472,7 +571,7 @@ class ClinicService:
                         slot["doctor_id"],
                         clean_slot_id,
                         slot["service_type"],
-                        notes or "",
+                        clean_notes,
                         now,
                         now,
                     ),
@@ -496,7 +595,7 @@ class ClinicService:
                     INSERT INTO idempotency_ops (idempotency_key, session_token, operation, status, result_json, created_at)
                     VALUES (?, ?, 'book', 'COMMITTED', ?, ?)
                     """,
-                    (idempotency_key, session_token, json.dumps(receipt), now),
+                    (clean_idem, session_token, json.dumps(receipt), now),
                 )
         except sqlite3.IntegrityError:
             alts = self._nearest_open_slots(limit=3)
@@ -513,13 +612,13 @@ class ClinicService:
                 self.conn,
                 session_token,
                 "timeout_unknown",
-                {"operation": "book", "idempotency_key": idempotency_key},
+                {"operation": "book", "idempotency_key": clean_idem},
             )
             return {
                 "ok": False,
                 "db_verified": False,
                 "error": "TIMEOUT_UNKNOWN",
-                "idempotency_key": idempotency_key,
+                "idempotency_key": clean_idem,
                 "message": (
                     "The booking API timed out before returning a confirmation. "
                     "Do NOT claim success and do NOT retry blindly; call get_operation_status with this idempotency_key."
@@ -549,12 +648,27 @@ class ClinicService:
                 "message": "Read back the new date/time and get explicit caller confirmation first.",
             }
 
-        replay = self._check_idempotency(idempotency_key)
+        clean_appt_id = str(appointment_id or "").strip().upper()
+        clean_new_slot = str(new_slot_id or "").strip()
+        clean_idem = str(idempotency_key or "").strip()
+        if (
+            not clean_appt_id
+            or len(clean_appt_id) > 64
+            or not clean_new_slot
+            or len(clean_new_slot) > 64
+            or not clean_idem
+            or len(clean_idem) > 96
+        ):
+            return {
+                "ok": False,
+                "db_verified": False,
+                "error": "INVALID_INPUT",
+                "message": "Malformed appointment_id, new_slot_id, or idempotency_key.",
+            }
+
+        replay = self._check_idempotency(clean_idem)
         if replay:
             return replay
-
-        clean_appt_id = (appointment_id or "").strip().upper()
-        clean_new_slot = (new_slot_id or "").strip()
 
         with immediate_tx(self.conn):
             appt = self.conn.execute(
@@ -651,7 +765,7 @@ class ClinicService:
                 INSERT INTO idempotency_ops (idempotency_key, session_token, operation, status, result_json, created_at)
                 VALUES (?, ?, 'reschedule', 'COMMITTED', ?, ?)
                 """,
-                (idempotency_key, session_token, json.dumps(receipt), now),
+                (clean_idem, session_token, json.dumps(receipt), now),
             )
 
         if self.chaos.consume_timeout():
@@ -659,13 +773,13 @@ class ClinicService:
                 self.conn,
                 session_token,
                 "timeout_unknown",
-                {"operation": "reschedule", "idempotency_key": idempotency_key},
+                {"operation": "reschedule", "idempotency_key": clean_idem},
             )
             return {
                 "ok": False,
                 "db_verified": False,
                 "error": "TIMEOUT_UNKNOWN",
-                "idempotency_key": idempotency_key,
+                "idempotency_key": clean_idem,
                 "message": "Reschedule request timed out; call get_operation_status before retrying.",
             }
 
@@ -691,11 +805,19 @@ class ClinicService:
                 "message": "Read back the appointment details and get explicit confirmation before cancelling.",
             }
 
-        replay = self._check_idempotency(idempotency_key)
+        clean_appt_id = str(appointment_id or "").strip().upper()
+        clean_idem = str(idempotency_key or "").strip()
+        if not clean_appt_id or len(clean_appt_id) > 64 or not clean_idem or len(clean_idem) > 96:
+            return {
+                "ok": False,
+                "db_verified": False,
+                "error": "INVALID_INPUT",
+                "message": "Malformed appointment_id or idempotency_key.",
+            }
+
+        replay = self._check_idempotency(clean_idem)
         if replay:
             return replay
-
-        clean_appt_id = (appointment_id or "").strip().upper()
         with immediate_tx(self.conn):
             appt = self.conn.execute(
                 """
@@ -754,7 +876,7 @@ class ClinicService:
                 INSERT INTO idempotency_ops (idempotency_key, session_token, operation, status, result_json, created_at)
                 VALUES (?, ?, 'cancel', 'COMMITTED', ?, ?)
                 """,
-                (idempotency_key, session_token, json.dumps(receipt), now),
+                (clean_idem, session_token, json.dumps(receipt), now),
             )
 
         if self.chaos.consume_timeout():
@@ -762,13 +884,13 @@ class ClinicService:
                 self.conn,
                 session_token,
                 "timeout_unknown",
-                {"operation": "cancel", "idempotency_key": idempotency_key},
+                {"operation": "cancel", "idempotency_key": clean_idem},
             )
             return {
                 "ok": False,
                 "db_verified": False,
                 "error": "TIMEOUT_UNKNOWN",
-                "idempotency_key": idempotency_key,
+                "idempotency_key": clean_idem,
                 "message": "Cancellation request timed out; call get_operation_status before retrying.",
             }
 
@@ -777,9 +899,10 @@ class ClinicService:
 
     def get_operation_status(self, session_token: str, idempotency_key: str) -> dict[str, Any]:
         """Reconcile an UNKNOWN timeout by checking committed DB operation + live appointment state."""
+        clean_idem = str(idempotency_key or "").strip()
         op = self.conn.execute(
             "SELECT * FROM idempotency_ops WHERE idempotency_key = ? AND session_token = ?",
-            (idempotency_key, session_token),
+            (clean_idem, session_token),
         ).fetchone()
         if not op:
             return {
@@ -794,7 +917,8 @@ class ClinicService:
             "SELECT id, status, slot_id FROM appointments WHERE id = ?",
             (receipt.get("booking_id"),),
         ).fetchone()
-        verified_live = bool(appt and appt["status"] == receipt.get("status"))
+        slot_matches = True if "slot_id" not in receipt else bool(appt and appt["slot_id"] == receipt.get("slot_id"))
+        verified_live = bool(appt and appt["status"] == receipt.get("status") and slot_matches)
         receipt["reconciled"] = True
         receipt["committed"] = verified_live
         receipt["db_verified"] = verified_live

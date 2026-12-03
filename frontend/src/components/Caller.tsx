@@ -126,6 +126,7 @@ function ConnectedCaller({
   const transcriptions = useTranscriptions();
   const [textInput, setTextInput] = useState("");
   const [bargeInFlash, setBargeInFlash] = useState(false);
+  const [lastFirstAudioMs, setLastFirstAudioMs] = useState<number | null>(null);
 
   const prevStateRef = useRef<string>(state);
   const turnEndAtRef = useRef<number | null>(null);
@@ -137,6 +138,7 @@ function ConnectedCaller({
     } else if (prev === "thinking" && state === "speaking" && turnEndAtRef.current !== null) {
       const elapsed = Math.round(performance.now() - turnEndAtRef.current);
       if (elapsed > 20 && elapsed < 30000) {
+        setLastFirstAudioMs(elapsed);
         onLatencySample(elapsed);
       }
       turnEndAtRef.current = null;
@@ -188,6 +190,7 @@ function ConnectedCaller({
         </h2>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           <span className={`pill ${stateColor}`}>Agent: {state}</span>
+          {lastFirstAudioMs !== null && <span className="pill blue">First Audio: {lastFirstAudioMs} ms</span>}
           {bargeInFlash && <span className="pill amber">Barge-In Detected</span>}
           {verifiedPatientId ? (
             <span className="pill green">

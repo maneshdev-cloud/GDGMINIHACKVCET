@@ -1,4 +1,4 @@
-"""LiveKit Agents entrypoint connecting WebRTC audio, MCPToolset, and live telemetry."""
+"""LiveKit Agents entrypoint connecting prewarmed VAD, WebRTC audio, MCPToolset, and stage waterfall telemetry."""
 
 from __future__ import annotations
 
@@ -10,17 +10,18 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
-from livekit.agents import AgentServer, AgentSession, JobContext, cli
+from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, cli, metrics
 from livekit.agents.llm.mcp import MCPServerHTTP, MCPToolOptions, MCPToolset
 from livekit.agents.llm.tool_context import ToolFlag
 from livekit.agents.metrics.usage import LLMModelUsage, STTModelUsage, TTSModelUsage
 
-from agent.concierge import ClinicConcierge
+from agent.concierge import ClinicConcierge, prune_chat_context
 from agent.providers import (
     build_llm,
     build_stt,
     build_tts,
     build_vad_and_turn_handling,
+    load_fast_vad,
     resolve_effective_providers,
 )
 
@@ -61,6 +62,14 @@ RATE_CARD = {
 }
 
 server = AgentServer()
+
+
+def prewarm(proc: JobProcess) -> None:
+    """Preload Silero VAD ONNX model once per worker process to eliminate cold-start delay."""
+    proc.userdata["vad"] = load_fast_vad()
+
+
+server.setup_fnc = prewarm
 
 
 def _estimate_cost_usd(
@@ -127,7 +136,8 @@ async def entrypoint(ctx: JobContext) -> None:
             pass
 
     speech_provider, llm_provider = resolve_effective_providers()
-    vad_inst, turn_handling = build_vad_and_turn_handling(speech_provider)
+    prewarmed_vad = ctx.proc.userdata.get("vad") if hasattr(ctx, "proc") and hasattr(ctx.proc, "userdata") else None
+    vad_inst, turn_handling = build_vad_and_turn_handling(speech_provider, prewarmed_vad=prewarmed_vad)
     addendum = await _fetch_active_addendum(backend_url)
 
     mcp_toolset = MCPToolset(
@@ -154,7 +164,15 @@ async def entrypoint(ctx: JobContext) -> None:
         "llm_cached_tokens": 0,
         "llm_output_tokens": 0,
     }
-    turn_timing: dict[str, float | None] = {"user_ended_at": None}
+    turn_timing: dict[str, Any] = {
+        "user_ended_at": None,
+        "stt_ms": None,
+        "eou_ms": None,
+        "llm_ttft_ms": None,
+        "mcp_db_ms": None,
+        "tts_ttfb_ms": None,
+        "prompt_cached_tokens": 0,
+    }
 
     def emit_telemetry(event_type: str, payload: dict[str, Any], turn_id: int) -> None:
         asyncio.create_task(
@@ -181,12 +199,35 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=build_llm(llm_provider),
         tts=build_tts(speech_provider),
         turn_handling=turn_handling,
+        max_tool_steps=5,
     )
+
+    @session.on("metrics_collected")
+    def _on_metrics_collected(ev: Any) -> None:
+        m = getattr(ev, "metrics", None)
+        if m is None:
+            return
+        if isinstance(m, metrics.EOUMetrics):
+            turn_timing["eou_ms"] = round(float(m.end_of_utterance_delay) * 1000.0, 1)
+            turn_timing["stt_ms"] = round(float(m.transcription_delay) * 1000.0, 1)
+        elif isinstance(m, metrics.STTMetrics) and turn_timing["stt_ms"] is None:
+            if getattr(m, "duration", 0.0) > 0:
+                turn_timing["stt_ms"] = round(float(m.duration) * 1000.0, 1)
+        elif isinstance(m, metrics.LLMMetrics):
+            if not getattr(m, "cancelled", False):
+                turn_timing["llm_ttft_ms"] = round(float(m.ttft) * 1000.0, 1)
+                turn_timing["prompt_cached_tokens"] = int(getattr(m, "prompt_cached_tokens", 0) or 0)
+        elif isinstance(m, metrics.TTSMetrics):
+            if not getattr(m, "cancelled", False):
+                turn_timing["tts_ttfb_ms"] = round(float(m.ttfb) * 1000.0, 1)
 
     @session.on("user_state_changed")
     def _on_user_state(ev: Any) -> None:
         if getattr(ev, "old_state", None) == "speaking" and getattr(ev, "new_state", None) == "listening":
             turn_timing["user_ended_at"] = time.perf_counter()
+            turn_timing["llm_ttft_ms"] = None
+            turn_timing["mcp_db_ms"] = None
+            turn_timing["tts_ttfb_ms"] = None
 
     @session.on("agent_state_changed")
     def _on_agent_state(ev: Any) -> None:
@@ -194,7 +235,19 @@ async def entrypoint(ctx: JobContext) -> None:
             turn_ms = round((time.perf_counter() - turn_timing["user_ended_at"]) * 1000.0, 1)
             turn_timing["user_ended_at"] = None
             latencies_ms.append(turn_ms)
-            emit_telemetry("latency", {"turn_ms": turn_ms}, agent.turn_id)
+            emit_telemetry(
+                "latency",
+                {
+                    "turn_ms": turn_ms,
+                    "stt_ms": turn_timing["stt_ms"],
+                    "eou_ms": turn_timing["eou_ms"],
+                    "llm_ttft_ms": turn_timing["llm_ttft_ms"],
+                    "mcp_db_ms": turn_timing["mcp_db_ms"],
+                    "tts_ttfb_ms": turn_timing["tts_ttfb_ms"],
+                    "prompt_cached_tokens": turn_timing["prompt_cached_tokens"],
+                },
+                agent.turn_id,
+            )
 
     @session.on("conversation_item_added")
     def _on_item(ev: Any) -> None:
@@ -203,12 +256,28 @@ async def entrypoint(ctx: JobContext) -> None:
             text = item.text_content or ""
             if text and item.role in ("user", "assistant"):
                 emit_telemetry("transcript", {"role": item.role, "text": text}, agent.turn_id)
+            if item.role == "assistant" and len(agent.chat_ctx.items) > 10:
+                # Prune persisted agent context right after assistant turn so next preemptive_generation matches cleanly.
+                asyncio.create_task(
+                    agent.update_chat_ctx(
+                        prune_chat_context(agent.chat_ctx, agent.workflow_state, max_items=8),
+                        exclude_invalid_function_calls=True,
+                    )
+                )
 
     @session.on("function_tools_executed")
     def _on_tools(ev: Any) -> None:
+        if agent.last_tool_started_at is not None:
+            mcp_ms = round((time.perf_counter() - agent.last_tool_started_at) * 1000.0, 1)
+            turn_timing["mcp_db_ms"] = round((turn_timing["mcp_db_ms"] or 0.0) + mcp_ms, 1)
+            agent.last_tool_started_at = None
         for call, out in ev.zipped():
             parsed = agent.record_tool_outcome(call.name, out.output)
-            emit_telemetry("tool_result", {"tool": call.name, "output": parsed}, agent.turn_id)
+            emit_telemetry(
+                "tool_result",
+                {"tool": call.name, "output": parsed, "mcp_db_ms": turn_timing["mcp_db_ms"]},
+                agent.turn_id,
+            )
 
     @session.on("session_usage_updated")
     def _on_usage(ev: Any) -> None:

@@ -1,5 +1,5 @@
 import { Activity, CheckCircle2, ShieldAlert, FileCheck2, Clock } from "lucide-react";
-import type { CallEventItem, OverviewResponse, SessionDetail } from "../App.tsx";
+import type { CallEventItem, LatencyWaterfall, OverviewResponse, SessionDetail } from "../App.tsx";
 
 interface LedgerProps {
   sessionDetail: SessionDetail | null;
@@ -28,12 +28,23 @@ export function Ledger({ sessionDetail, events, overview, clientLatencies }: Led
     ? String(stateEvents[stateEvents.length - 1].payload.state ?? "IDLE")
     : "IDLE";
 
+  const clientP50 = percentile(clientLatencies, 50);
   const clientP95 = percentile(clientLatencies, 95);
   const metrics = overview?.metrics;
+  const p50Display = clientP50 ?? metrics?.p50_latency_ms;
   const p95Display = clientP95 ?? metrics?.p95_latency_ms;
   const costPerResolved = metrics?.cost_per_resolved_call_usd;
 
+  const latencyEvents = events.filter((e) => e.event_type === "latency");
+  const latestLatency: LatencyWaterfall | null = latencyEvents.length
+    ? (latencyEvents[latencyEvents.length - 1].payload as LatencyWaterfall)
+    : (metrics?.latest_waterfall ?? null);
+  const latestClientAudio = clientLatencies.length ? clientLatencies[clientLatencies.length - 1] : null;
+
   const proofEvents = events.filter((e) => e.event_type !== "transcript");
+
+  const formatMs = (v: number | null | undefined) =>
+    v !== null && v !== undefined ? `${Math.round(v)} ms` : "—";
 
   return (
     <section className="card" aria-labelledby="ledger-heading">
@@ -72,7 +83,9 @@ export function Ledger({ sessionDetail, events, overview, clientLatencies }: Led
             {p95Display !== null && p95Display !== undefined ? `${p95Display} ms` : "—"}
           </div>
           <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-            {clientLatencies.length > 0 ? `Client audio n=${clientLatencies.length}` : "Backend pipeline P95"}
+            {clientLatencies.length > 0
+              ? `Client P50 ${p50Display ?? "—"} ms (n=${clientLatencies.length})`
+              : `Pipeline P50 ${p50Display ?? "—"} ms`}
           </div>
         </div>
 
@@ -98,6 +111,28 @@ export function Ledger({ sessionDetail, events, overview, clientLatencies }: Led
               STT: {sessionDetail.session.stt_seconds.toFixed(1)}s · ${sessionDetail.session.total_cost_usd.toFixed(5)}
             </div>
           )}
+        </div>
+      </div>
+
+      {/* Per-Stage Latency Waterfall */}
+      <div className="event-item" style={{ padding: "8px 10px" }} aria-label="Per-stage latency waterfall">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--muted)" }}>
+            Stage Waterfall (STT → LLM TTFT → MCP/DB → TTS TTFB)
+          </span>
+          {latestLatency?.prompt_cached_tokens ? (
+            <span className="pill green">Cached Prefix: {latestLatency.prompt_cached_tokens} tok</span>
+          ) : null}
+        </div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+          <span className="pill blue">STT: {formatMs(latestLatency?.stt_ms)}</span>
+          <span className="pill blue">EOU: {formatMs(latestLatency?.eou_ms)}</span>
+          <span className="pill blue">LLM TTFT: {formatMs(latestLatency?.llm_ttft_ms)}</span>
+          <span className="pill green">MCP/DB: {formatMs(latestLatency?.mcp_db_ms)}</span>
+          <span className="pill blue">TTS TTFB: {formatMs(latestLatency?.tts_ttfb_ms)}</span>
+          <span className="pill">
+            1st Audio: {formatMs(latestClientAudio ?? latestLatency?.turn_ms)}
+          </span>
         </div>
       </div>
 
