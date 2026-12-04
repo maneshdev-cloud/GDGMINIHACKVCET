@@ -74,9 +74,21 @@ async def test_live_10_scenarios_with_db_assertions(tmp_path: Path):
             return json.dumps(res)
 
         @function_tool
+        async def check_patient_by_phone(phone: str) -> str:
+            res = svc.check_patient_by_phone(phone=phone, session_token=session_token)
+            concierge_holder["agent"].record_tool_outcome("check_patient_by_phone", res)
+            return json.dumps(res)
+
+        @function_tool
         async def verify_caller(phone: str, pin: str) -> str:
             res = svc.verify_caller(session_token=session_token, phone=phone, pin=pin)
             concierge_holder["agent"].record_tool_outcome("verify_caller", res)
+            return json.dumps(res)
+
+        @function_tool
+        async def register_patient(name: str, phone: str, pin: str) -> str:
+            res = svc.register_patient(session_token=session_token, name=name, phone=phone, pin=pin)
+            concierge_holder["agent"].record_tool_outcome("register_patient", res)
             return json.dumps(res)
 
         @function_tool
@@ -118,14 +130,31 @@ async def test_live_10_scenarios_with_db_assertions(tmp_path: Path):
             return json.dumps(res)
 
         @function_tool
-        async def create_handoff_ticket(reason: str, intent: str, summary_points: list[str]) -> str:
-            res = svc.create_handoff_ticket(session_token, reason, intent, summary_points)
+        async def create_handoff_ticket(
+            reason: str,
+            intent: str,
+            summary_points: list[str],
+            preferred_doctor: str = "",
+            caller_phone: str = "",
+            preferred_date: str = "",
+        ) -> str:
+            res = svc.create_handoff_ticket(
+                session_token,
+                reason,
+                intent,
+                summary_points,
+                preferred_doctor=preferred_doctor,
+                caller_phone=caller_phone,
+                preferred_date=preferred_date,
+            )
             concierge_holder["agent"].record_tool_outcome("create_handoff_ticket", res)
             return json.dumps(res)
 
         tools = [
             search_business_facts,
+            check_patient_by_phone,
             verify_caller,
+            register_patient,
             list_available_slots,
             list_my_appointments,
             book_appointment,

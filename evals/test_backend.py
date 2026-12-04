@@ -632,16 +632,29 @@ def test_phone_first_lookup_new_registration_same_pin_and_reset(tmp_path: Path, 
     booked = svc.book_appointment("sess-new-1", slot, confirmed=True, idempotency_key="k-riya-1")
     assert booked["ok"] is True and booked["db_verified"] is True
 
-    # 3. Settings-based PIN reset updates PBKDF2 hash without affecting other caller sharing old PIN
+    # 3. Settings-based PIN reset enforces caller capability / current PIN and never affects other callers
     unauth_reset = client.post("/api/patient/reset-pin", json={"phone": "9876543210", "new_pin": "8765"})
     assert unauth_reset.status_code == 401
+
+    # Leaked/bare session_token without call_secret or current_pin MUST be rejected (P0-1 regression)
+    bare_session_reset = client.post(
+        "/api/patient/reset-pin",
+        json={"session_token": "sess-new-1", "patient_id": reg1["patient_id"], "new_pin": "8765"},
+    )
+    assert bare_session_reset.status_code == 401
 
     bad_fmt = client.post("/api/patient/reset-pin", json={"session_token": "sess-new-1", "new_pin": "12"})
     assert bad_fmt.status_code == 422
 
+    call_secret = svc.issue_call_secret("sess-new-1")
     ok_reset = client.post(
         "/api/patient/reset-pin",
-        json={"session_token": "sess-new-1", "patient_id": reg1["patient_id"], "new_pin": "8765"},
+        json={
+            "session_token": "sess-new-1",
+            "call_secret": call_secret,
+            "patient_id": reg1["patient_id"],
+            "new_pin": "8765",
+        },
     )
     assert ok_reset.status_code == 200 and ok_reset.json()["ok"] is True
 
@@ -783,6 +796,153 @@ def test_adaptive_flow_and_safety_gates_preserved():
     _, allowed, reason = agent.enforce_response_gate("Sure, your appointment is confirmed for tomorrow at 10 AM.")
     assert allowed is False
     assert reason == "NO_CURRENT_TURN_DB_RECEIPT"
+
+
+def test_security_p0_pin_reset_requires_capability_and_scrubs_overview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P0-1 regression: leaked active_session_token cannot reset PINs and public overview scrubs phone PII."""
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "sec_p0.db"))
+    monkeypatch.setenv("OPERATOR_KEY", "op-secret-audit")
+    importlib.reload(main_mod)
+    client = TestClient(main_mod.app)
+    svc = main_mod.clinic
+
+    start = client.post("/api/call/start?dry_run=true").json()
+    sess_tok = start["session_token"]
+    call_secret = start["call_secret"]
+    assert call_secret and len(call_secret) >= 20
+
+    # Victim PAT-101 verifies session and triggers waitlist callback containing phone
+    assert svc.verify_caller(sess_tok, "9820111222", "1234")["verified"] is True
+    svc.create_handoff_ticket(
+        session_token=sess_tok,
+        reason="Specialist waitlist",
+        intent="specialist_waitlist",
+        summary_points=["Waitlist requested"],
+        preferred_doctor="Dr. Priya Nair (Specialist)",
+        caller_phone="9820111222",
+    )
+
+    # Public /api/overview must never expose call_secret or full raw caller_phone
+    pub_ov = client.get("/api/overview").json()
+    assert pub_ov["active_session_token"] == sess_tok
+    assert call_secret not in json.dumps(pub_ov)
+    assert "9820111222" not in json.dumps(pub_ov)
+    assert pub_ov["handoff_tickets"][0]["summary"]["caller_phone_masked"] == "******1222"
+
+    # Authenticated operator receives full callback phone when supplying X-Operator-Key
+    op_ov = client.get("/api/overview", headers={"X-Operator-Key": "op-secret-audit"}).json()
+    assert op_ov["handoff_tickets"][0]["summary"]["caller_phone"] == "9820111222"
+
+    # Attacker using leaked active_session_token from /api/overview CANNOT reset PAT-101's PIN
+    hijack = client.post("/api/patient/reset-pin", json={"session_token": sess_tok, "new_pin": "0000"})
+    assert hijack.status_code == 401
+    # PAT-101 original PIN still works
+    assert svc.verify_caller("sess-check-1", "9820111222", "1234")["verified"] is True
+
+    # Unknown phone vs wrong current_pin return uniform 401 (no phone enumeration oracle)
+    unk = client.post(
+        "/api/patient/reset-pin",
+        json={"phone": "9999988888", "current_pin": "1111", "new_pin": "2222"},
+    )
+    wrong = client.post(
+        "/api/patient/reset-pin",
+        json={"phone": "9820111222", "current_pin": "1111", "new_pin": "2222"},
+    )
+    assert unk.status_code == 401 and wrong.status_code == 401
+    assert unk.json()["detail"] == wrong.json()["detail"]
+
+    # Caller with valid phone + current_pin resets cleanly
+    cred_reset = client.post(
+        "/api/patient/reset-pin",
+        json={"phone": "9820111222", "current_pin": "1234", "new_pin": "5555"},
+    )
+    assert cred_reset.status_code == 200 and cred_reset.json()["ok"] is True
+
+    # Closed session (HANDED_OFF above) rejects call_secret-only reset without current_pin
+    closed_reset = client.post(
+        "/api/patient/reset-pin",
+        json={"session_token": sess_tok, "call_secret": call_secret, "new_pin": "6666"},
+    )
+    assert closed_reset.status_code == 401
+
+
+def test_p1_pin_bruteforce_lockout_and_reschedule_integrity_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P1-1 & P1-4 regression: lock out >5 wrong PIN attempts and catch reschedule IntegrityError safely."""
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "p1_lock.db"))
+    importlib.reload(main_mod)
+    client = TestClient(main_mod.app)
+    svc = main_mod.clinic
+
+    svc.register_session("sess-bf", "room-bf")
+    for _ in range(5):
+        r = svc.verify_caller("sess-bf", "9820333444", "0000")
+        assert r["verified"] is False and r["error"] == "INVALID_CREDENTIALS"
+
+    # 6th attempt — even with correct PIN — is locked out (anti-brute-force)
+    locked = svc.verify_caller("sess-bf", "9820333444", "5678")
+    assert locked["verified"] is False and locked["error"] == "PIN_LOCKED"
+
+    # REST reset-pin shares lockout protection and responds HTTP 429
+    rest_locked = client.post(
+        "/api/patient/reset-pin",
+        json={"phone": "9820333444", "current_pin": "5678", "new_pin": "2468"},
+    )
+    assert rest_locked.status_code == 429
+
+    # Non-locked patient PAT-101 reschedule IntegrityError safety check (simulate conflict on replacement slot)
+    assert svc.verify_caller("sess-resch", "9820111222", "1234")["verified"] is True
+    taken_slot = main_mod.conn.execute("SELECT slot_id FROM appointments WHERE id = 'APT-1002'").fetchone()["slot_id"]
+    conflict_res = svc.reschedule_appointment("sess-resch", "APT-1001", taken_slot, confirmed=True, idempotency_key="k-p1-res")
+    assert conflict_res["ok"] is False and conflict_res["error"] == "SLOT_TAKEN"
+    assert main_mod.conn.execute("SELECT status FROM appointments WHERE id = 'APT-1001'").fetchone()["status"] == "BOOKED"
+
+
+def test_p1_concierge_medical_secret_and_marathi_pre_tts_gate():
+    """P1-3 regression: Pre-TTS gate blocks unauthorized medical dosages, PBKDF2 hashes, and Marathi false claims."""
+    agent = ClinicConcierge()
+
+    agent.reset_for_new_turn()
+    _, ok_med, reason_med = agent.enforce_response_gate("You should take Paracetamol 500mg twice daily.")
+    assert ok_med is False and reason_med == "CLINICAL_ADVICE_BLOCKED"
+
+    agent.reset_for_new_turn()
+    _, ok_sec, reason_sec = agent.enforce_response_gate("Stored hash is pbkdf2_sha256$100000$abcd$1234.")
+    assert ok_sec is False and reason_sec == "INTERNAL_SECRET_BLOCKED"
+
+    agent.reset_for_new_turn()
+    _, ok_mr, reason_mr = agent.enforce_response_gate("तुमची अपॉइंटमेंट बुक झाले आहे.")
+    assert ok_mr is False and reason_mr == "NO_CURRENT_TURN_DB_RECEIPT"
+
+
+def test_p1_concurrent_sqlite_writes_and_event_logging(clinic_env):
+    """P1-2 regression: concurrent reads/writes/log_call_event share sqlite3 connection without lock collisions."""
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.db import log_call_event
+
+    conn, svc, _ = clinic_env
+    svc.verify_caller("sess-aarav", "9820111222", "1234")
+    open_slots = svc.list_available_slots("Nair")["slots"]
+
+    def _worker(idx: int) -> None:
+        log_call_event(conn, "sess-aarav", "concurrent_ping", {"i": idx}, turn_id=idx)
+        _ = svc.list_available_slots("Mehta")
+        if idx < len(open_slots):
+            svc.book_appointment("sess-aarav", open_slots[idx]["slot_id"], confirmed=True, idempotency_key=f"conc-{idx}")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_worker, range(8)))
+
+    cnt = conn.execute("SELECT COUNT(*) FROM call_events WHERE session_token = 'sess-aarav' AND event_type = 'concurrent_ping'").fetchone()[0]
+    assert cnt == 8
+
 
 
 

@@ -57,14 +57,18 @@ _MUTATION_CLAIM_RE = re.compile(
     r"|(?:your|the)\s+(?:appointment|booking|slot)\s+(?:is|has\s+been)\s+(?:set|confirmed|booked|rescheduled|cancelled|canceled)"
     r"|(?:appointment|booking|reschedule|cancellation)\s+(?:is\s+)?(?:confirmed|booked|cancelled|canceled|completed)"
     r"|confirmation\s+(?:code|number|id)"
-    r"|APT-[A-Z0-9]{4,}\b.*\b(?:booked|confirmed|rescheduled|cancelled|canceled)"
-    r"|(?:book|confirm|reschedule|cancel|radd)\s+(?:ho\s+(?:gaya|gayi|gayee|chuka|chuki)|kar\s+(?:diya|di)|kiya\s+gaya)"
+    r"|(?:booking|appointment)\s+(?:ref|reference|id)[:\s]+APT-[A-Z0-9]{4,}\b"
+    r"|APT-[A-Z0-9]{4,}\b.*\b(?:booked|confirmed|rescheduled|cancelled|canceled|saved)"
+    r"|(?:book|confirm|reschedule|cancel|radd)\s+(?:ho\s+(?:gaya|gayi|gayee|chuka|chuki)|kar\s+(?:diya|di)|kiya\s+gaya|zhale|jhale|zala)"
     r")\b"
     r"|बुक\s+हो\s+(?:गया|गयी|गई)"
     r"|कन्फर्म\s+हो\s+(?:गया|गयी|गई)"
     r"|रीशेड्यूल\s+हो\s+(?:गया|गयी|गई)"
     r"|रद्द\s+हो\s+(?:गया|गयी|गई)"
     r"|बुक\s+कर\s+दिया"
+    r"|बुक\s+(?:झाले|झालं|झाला)"
+    r"|कन्फर्म\s+(?:झाले|झालं|झाला)"
+    r"|रद्द\s+(?:झाले|झालं|झाला)"
     r")",
     re.IGNORECASE,
 )
@@ -100,6 +104,17 @@ _LIVE_TRANSFER_CLAIM_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+_UNSAFE_CLINICAL_ADVICE_RE = re.compile(
+    r"\b(?:"
+    r"(?:you\s+should|i\s+recommend\s+you|please|can|start)\s+(?:take|taking)\s+(?:[a-z]+\s+)?(?:\d+\s*mg|paracetamol|ibuprofen|aspirin|amoxicillin|azithromycin|metformin|crocin|dolo|antibiotic|antibiotics|painkiller|tablet|tablets)"
+    r"|(?:i\s+(?:have\s+)?(?:diagnosed|prescribe)|my\s+diagnosis\s+is|take\s+\d+\s*mg)"
+    r"|(?:aap|tum)\s+(?:paracetamol|dolo|crocin|antibiotic|dawai|goli)\s+(?:le\s+lo|le\s+lijiye|kha\s+lo|kha\s+lijiye)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SECRET_LEAK_RE = re.compile(r"pbkdf2_sha256\$|BEGIN\s+(?:RSA|EC|OPENSSH)\s+PRIVATE\s+KEY", re.IGNORECASE)
 
 _SNAPSHOT_PREFIX = "[Workflow State Snapshot]"
 
@@ -471,6 +486,27 @@ class ClinicConcierge(Agent):
             return clean, True, None
 
         is_hi = self.caller_language in ("hi", "hinglish")
+
+        # 0. Guard internal credential hash leaks or unauthorized medical diagnosis/prescription claims.
+        if _SECRET_LEAK_RE.search(clean):
+            replacement = (
+                "Privacy aur security niyamon ke karan main yeh internal jankari share nahi kar sakti."
+                if is_hi
+                else "I cannot share internal security credentials due to clinic privacy safeguards."
+            )
+            self.blocked_unverified_count += 1
+            self._emit("verification_gate", {"allowed": False, "reason": "INTERNAL_SECRET_BLOCKED"})
+            return replacement, False, "INTERNAL_SECRET_BLOCKED"
+
+        if _UNSAFE_CLINICAL_ADVICE_RE.search(clean):
+            replacement = (
+                "Main medical diagnosis ya dawai nahi bata sakti. Emergency ya chest pain ke liye 108 par call karein ya doctor se appointment book karein."
+                if is_hi
+                else "I cannot provide medical diagnoses or prescriptions. For chest pain or emergencies call 108, or let me book a consultation with a doctor."
+            )
+            self.blocked_unverified_count += 1
+            self._emit("verification_gate", {"allowed": False, "reason": "CLINICAL_ADVICE_BLOCKED", "blocked_text": clean})
+            return replacement, False, "CLINICAL_ADVICE_BLOCKED"
 
         # 1. Guard live-transfer claims when only a callback ticket exists.
         if _LIVE_TRANSFER_CLAIM_RE.search(clean) and self.turn_handoff_status != "ACCEPTED":

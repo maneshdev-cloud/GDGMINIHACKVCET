@@ -180,7 +180,7 @@ interface NetworkNotice {
   message: string;
 }
 
-const BASE_POLL_MS = 1000;
+const BASE_POLL_MS = 1500;
 const MAX_BACKOFF_MS = 20000;
 
 function deriveEventAgentState(events: CallEventItem[]): string {
@@ -330,6 +330,7 @@ function getLiveVerifiedPatient(
 export default function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [ownCallSecret, setOwnCallSecret] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
   const [livekitConn, setLivekitConn] = useState<{ url: string; token: string; roomName: string } | null>(null);
   const [operatorConn, setOperatorConn] = useState<{ url: string; token: string; roomName: string } | null>(null);
@@ -542,6 +543,7 @@ export default function App() {
         return;
       }
       setSessionToken(data.session_token);
+      setOwnCallSecret(typeof data.call_secret === "string" ? data.call_secret : null);
       if (data.token && data.url) {
         setLivekitConn({ url: data.url, token: data.token, roomName: data.room_name });
       } else {
@@ -584,6 +586,7 @@ export default function App() {
     latestTranscriptsRef.current = [];
     setMediaIssue(null);
     setLivekitConn(null);
+    setOwnCallSecret(null);
     setAgentVoiceState("idle");
     setNetworkNotice((prev) => (prev?.kind === "livekit" ? null : prev));
   };
@@ -1330,9 +1333,10 @@ export default function App() {
 
       <SettingsModal
         open={settingsOpen}
-        sessionToken={sessionToken}
-        verifiedPatientId={liveVerified.id}
-        verifiedPatientName={activeVerifiedName}
+        sessionToken={livekitConn && ownCallSecret ? sessionToken : null}
+        callSecret={livekitConn ? ownCallSecret : null}
+        verifiedPatientId={livekitConn && ownCallSecret ? liveVerified.id : null}
+        verifiedPatientName={livekitConn && ownCallSecret ? activeVerifiedName : null}
         activePhoneHint={patientHint?.phone ?? null}
         onClose={() => setSettingsOpen(false)}
         onPinResetSuccess={(pid, pname) => {

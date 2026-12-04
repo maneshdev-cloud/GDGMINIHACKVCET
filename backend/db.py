@@ -113,6 +113,13 @@ def _lock_for(conn: sqlite3.Connection) -> threading.RLock:
 
 
 @contextmanager
+def db_lock(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Serialize read/write statements on a shared check_same_thread=False SQLite connection."""
+    with _lock_for(conn):
+        yield conn
+
+
+@contextmanager
 def immediate_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """Run a per-connection thread-serialized atomic SQLite write transaction using BEGIN IMMEDIATE."""
     with _lock_for(conn):
@@ -475,13 +482,14 @@ def rebuild_kb_fts(conn: sqlite3.Connection) -> None:
 
 def seed_demo_session(conn: sqlite3.Connection, session_token: str, room_name: str) -> None:
     """Create a call session row if missing."""
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO call_sessions (session_token, room_name, created_at)
-        VALUES (?, ?, ?)
-        """,
-        (session_token, room_name, now_ist_iso()),
-    )
+    with _lock_for(conn):
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO call_sessions (session_token, room_name, created_at)
+            VALUES (?, ?, ?)
+            """,
+            (session_token, room_name, now_ist_iso()),
+        )
 
 
 def log_call_event(
@@ -492,11 +500,12 @@ def log_call_event(
     turn_id: int = 0,
 ) -> None:
     """Persist a structured call/tool/latency/verification telemetry event."""
-    seed_demo_session(conn, session_token, "auto-session")
-    conn.execute(
-        """
-        INSERT INTO call_events (session_token, ts_iso, turn_id, event_type, payload_json)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (session_token, now_ist_iso(), turn_id, event_type, json.dumps(payload)),
-    )
+    with _lock_for(conn):
+        seed_demo_session(conn, session_token, "auto-session")
+        conn.execute(
+            """
+            INSERT INTO call_events (session_token, ts_iso, turn_id, event_type, payload_json)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (session_token, now_ist_iso(), turn_id, event_type, json.dumps(payload)),
+        )

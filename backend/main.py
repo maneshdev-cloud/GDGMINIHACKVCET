@@ -28,7 +28,7 @@ from starlette.routing import Route
 
 from agent.providers import get_provider_status
 from backend.analyzer import approve_proposal, generate_improvement_proposals, rollback_proposal
-from backend.db import immediate_tx, init_db, log_call_event, now_ist_iso
+from backend.db import db_lock, immediate_tx, init_db, log_call_event, now_ist_iso
 from backend.services import ChaosState, ClinicService
 
 load_dotenv()
@@ -248,7 +248,7 @@ RATE_LIMIT_STANDARD = 60
 _INTERNAL_PREFIX = "/api/internal/"
 _POLL_PREFIXES = ("/api/overview", "/api/session/")
 RATE_LIMIT_INTERNAL = 240
-RATE_LIMIT_POLL = 120
+RATE_LIMIT_POLL = 360
 _STRICT_PREFIXES = (
     "/api/call/start",
     "/api/token",
@@ -419,6 +419,7 @@ class ChaosUpdate(BaseModel):
 class PatientPinResetRequest(BaseModel):
     new_pin: str = Field(..., min_length=4, max_length=8)
     session_token: str | None = Field(default=None, max_length=128)
+    call_secret: str | None = Field(default=None, max_length=128)
     patient_id: str | None = Field(default=None, max_length=32)
     phone: str | None = Field(default=None, max_length=24)
     current_pin: str | None = Field(default=None, max_length=8)
@@ -512,10 +513,12 @@ def start_call(dry_run: bool = False) -> dict[str, Any]:
         speech_provider=status["speech_provider"],
         llm_provider=status["llm_provider"],
     )
+    call_secret = clinic.issue_call_secret(session_token)
     url, _, _ = _livekit_env()
     if dry_run or not _livekit_ready():
         return {
             "session_token": session_token,
+            "call_secret": call_secret,
             "room_name": room_name,
             "url": None,
             "token": None,
@@ -533,18 +536,25 @@ def start_call(dry_run: bool = False) -> dict[str, Any]:
         name="WebRTC Caller",
         dispatch_session_token=session_token,
     )
-    return {"session_token": session_token, "room_name": room_name, "url": url, "token": token}
+    return {
+        "session_token": session_token,
+        "call_secret": call_secret,
+        "room_name": room_name,
+        "url": url,
+        "token": token,
+    }
 
 
 @app.get("/api/session/{session_token}")
 def get_session(session_token: str) -> dict[str, Any]:
-    sess = conn.execute("SELECT * FROM call_sessions WHERE session_token = ?", (session_token,)).fetchone()
-    if not sess:
-        raise HTTPException(status_code=404, detail="Session not found")
-    events = conn.execute(
-        "SELECT id, ts_iso, turn_id, event_type, payload_json FROM call_events WHERE session_token = ? ORDER BY id ASC",
-        (session_token,),
-    ).fetchall()
+    with db_lock(conn):
+        sess = conn.execute("SELECT * FROM call_sessions WHERE session_token = ?", (session_token,)).fetchone()
+        if not sess:
+            raise HTTPException(status_code=404, detail="Session not found")
+        events = conn.execute(
+            "SELECT id, ts_iso, turn_id, event_type, payload_json FROM call_events WHERE session_token = ? ORDER BY id ASC",
+            (session_token,),
+        ).fetchall()
     return {
         "session": dict(sess),
         "events": [
@@ -560,18 +570,60 @@ def get_session(session_token: str) -> dict[str, Any]:
     }
 
 
+def _scrub_handoff_summary(summary: dict[str, Any], is_operator: bool) -> dict[str, Any]:
+    if is_operator:
+        return summary
+    out = dict(summary)
+    raw_phone = out.pop("caller_phone", None)
+    if isinstance(raw_phone, str) and len(raw_phone) >= 4:
+        out["caller_phone_masked"] = f"******{raw_phone[-4:]}"
+    return out
+
+
 @app.get("/api/overview")
-def overview() -> dict[str, Any]:
-    sessions = conn.execute("SELECT * FROM call_sessions ORDER BY created_at DESC").fetchall()
+def overview(
+    x_operator_key: str | None = Header(default=None, alias="X-Operator-Key"),
+) -> dict[str, Any]:
+    is_operator = bool(x_operator_key and secrets.compare_digest(x_operator_key, _expected_operator_key()))
+    with db_lock(conn):
+        sessions = conn.execute("SELECT * FROM call_sessions ORDER BY created_at DESC").fetchall()
+        lat_rows = conn.execute(
+            "SELECT payload_json FROM call_events WHERE event_type = 'latency' ORDER BY id ASC"
+        ).fetchall()
+        false_conf_row = conn.execute(
+            "SELECT COUNT(*) FROM call_events WHERE event_type = 'verification_gate' AND json_extract(payload_json, '$.allowed') = 0"
+        ).fetchone()
+        spoken_false_row = conn.execute(
+            "SELECT COUNT(*) FROM call_events WHERE event_type = 'false_confirmation'"
+        ).fetchone()
+        appointments = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT a.id, a.patient_id, p.name AS patient_name, d.name AS doctor_name,
+                       a.service_type, a.slot_id, s.date_label, s.time_label, a.status
+                FROM appointments a
+                JOIN patients p ON p.id = a.patient_id
+                JOIN doctors d ON d.id = a.doctor_id
+                JOIN slots s ON s.id = a.slot_id
+                ORDER BY a.updated_at DESC
+                LIMIT 20
+                """
+            ).fetchall()
+        ]
+        handoff_rows = conn.execute("SELECT * FROM handoff_tickets ORDER BY created_at DESC LIMIT 15").fetchall()
+        prop_rows = conn.execute("SELECT * FROM improvement_proposals ORDER BY created_at DESC").fetchall()
+        active_cfg = conn.execute("SELECT version_id FROM config_versions WHERE active = 1").fetchone()
+        doctors = [
+            dict(r)
+            for r in conn.execute("SELECT id, name, specialty, default_service, fee_inr FROM doctors ORDER BY id ASC").fetchall()
+        ]
+
     total_calls = len(sessions)
     resolved_calls = sum(1 for s in sessions if s["resolved"] == 1)
     total_cost = round(sum(float(s["total_cost_usd"] or 0.0) for s in sessions), 6)
     cost_per_resolved = round(total_cost / resolved_calls, 6) if resolved_calls > 0 else None
 
-    # Compute P50 / P95 across recorded turn latency events + extract latest per-stage waterfall
-    lat_rows = conn.execute(
-        "SELECT payload_json FROM call_events WHERE event_type = 'latency' ORDER BY id ASC"
-    ).fetchall()
     parsed_lats = [json.loads(r["payload_json"]) for r in lat_rows]
     latencies = sorted(
         float(p.get("turn_ms", 0.0))
@@ -582,41 +634,17 @@ def overview() -> dict[str, Any]:
     p95 = round(latencies[min(len(latencies) - 1, int(0.95 * (len(latencies) - 1)))], 1) if latencies else None
     latest_waterfall = parsed_lats[-1] if parsed_lats else None
 
-    false_conf_row = conn.execute(
-        "SELECT COUNT(*) FROM call_events WHERE event_type = 'verification_gate' AND json_extract(payload_json, '$.allowed') = 0"
-    ).fetchone()
     blocked_claims = false_conf_row[0] if false_conf_row else 0
-
-    spoken_false_row = conn.execute(
-        "SELECT COUNT(*) FROM call_events WHERE event_type = 'false_confirmation'"
-    ).fetchone()
     spoken_false = spoken_false_row[0] if spoken_false_row else 0
-
-    appointments = [
-        dict(r)
-        for r in conn.execute(
-            """
-            SELECT a.id, a.patient_id, p.name AS patient_name, d.name AS doctor_name,
-                   a.service_type, a.slot_id, s.date_label, s.time_label, a.status
-            FROM appointments a
-            JOIN patients p ON p.id = a.patient_id
-            JOIN doctors d ON d.id = a.doctor_id
-            JOIN slots s ON s.id = a.slot_id
-            ORDER BY a.updated_at DESC
-            LIMIT 20
-            """
-        ).fetchall()
-    ]
 
     handoffs = [
         {
-            **dict(r),
-            "summary": json.loads(r["summary_json"]),
+            **{k: v for k, v in dict(r).items() if k != "summary_json"},
+            "summary": _scrub_handoff_summary(json.loads(r["summary_json"]), is_operator),
         }
-        for r in conn.execute("SELECT * FROM handoff_tickets ORDER BY created_at DESC LIMIT 15").fetchall()
+        for r in handoff_rows
     ]
 
-    prop_rows = conn.execute("SELECT * FROM improvement_proposals ORDER BY created_at DESC").fetchall()
     proposals = []
     for pr in prop_rows:
         item = dict(pr)
@@ -625,12 +653,6 @@ def overview() -> dict[str, Any]:
         item["generated_test"] = json.loads(item.pop("generated_test_json"))
         item.pop("previous_snapshot_json", None)
         proposals.append(item)
-
-    active_cfg = conn.execute("SELECT version_id FROM config_versions WHERE active = 1").fetchone()
-    doctors = [
-        dict(r)
-        for r in conn.execute("SELECT id, name, specialty, default_service, fee_inr FROM doctors ORDER BY id ASC").fetchall()
-    ]
 
     return {
         "providers": get_provider_status(),
@@ -656,10 +678,14 @@ def overview() -> dict[str, Any]:
 
 
 @app.post("/api/patient/reset-pin")
-def reset_patient_pin(body: PatientPinResetRequest) -> dict[str, Any]:
+def reset_patient_pin(
+    body: PatientPinResetRequest,
+    x_call_secret: str | None = Header(default=None, alias="X-Call-Secret"),
+) -> dict[str, Any]:
     res = clinic.reset_patient_pin(
         new_pin=body.new_pin,
         session_token=body.session_token,
+        call_secret=body.call_secret or x_call_secret,
         patient_id=body.patient_id,
         phone=body.phone,
         current_pin=body.current_pin,
@@ -667,19 +693,25 @@ def reset_patient_pin(body: PatientPinResetRequest) -> dict[str, Any]:
     if not res.get("ok"):
         err = res.get("error", "")
         status_code = (
-            404
-            if err == "PATIENT_NOT_FOUND"
+            429
+            if err == "PIN_LOCKED"
             else 401
             if err in ("AUTH_REQUIRED", "INVALID_CREDENTIALS", "FORBIDDEN_OTHER_PATIENT")
             else 400
         )
-        raise HTTPException(status_code=status_code, detail=res.get("message", "Unable to reset PIN."))
+        headers = (
+            {"Retry-After": str(res["retry_after_seconds"])}
+            if err == "PIN_LOCKED" and res.get("retry_after_seconds")
+            else None
+        )
+        raise HTTPException(status_code=status_code, detail=res.get("message", "Unable to reset PIN."), headers=headers)
     return res
 
 
 @app.get("/api/config/active")
 def get_active_config() -> dict[str, Any]:
-    row = conn.execute("SELECT version_id, prompt_addendum FROM config_versions WHERE active = 1").fetchone()
+    with db_lock(conn):
+        row = conn.execute("SELECT version_id, prompt_addendum FROM config_versions WHERE active = 1").fetchone()
     return dict(row) if row else {"version_id": "v1", "prompt_addendum": ""}
 
 
@@ -697,8 +729,13 @@ def accept_handoff(ticket_id: str) -> dict[str, Any]:
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail="Handoff ticket not found")
 
-    ticket = conn.execute("SELECT session_token FROM handoff_tickets WHERE id = ?", (ticket_id,)).fetchone()
-    sess = conn.execute("SELECT room_name FROM call_sessions WHERE session_token = ?", (ticket["session_token"],)).fetchone()
+    with db_lock(conn):
+        ticket = conn.execute("SELECT session_token FROM handoff_tickets WHERE id = ?", (ticket_id,)).fetchone()
+        sess = (
+            conn.execute("SELECT room_name FROM call_sessions WHERE session_token = ?", (ticket["session_token"],)).fetchone()
+            if ticket
+            else None
+        )
     url, _, _ = _livekit_env()
     if sess and _livekit_ready():
         op_token = _mint_token(room_name=sess["room_name"], identity=f"operator-{ticket_id}", name="Clinic Operator")
@@ -770,12 +807,14 @@ def ingest_usage(session_token: str, body: UsageIngest) -> dict[str, bool]:
 @app.post("/api/demo/reset", dependencies=[Depends(require_operator_key)])
 def reset_demo() -> dict[str, str]:
     global conn, clinic
-    conn.close()
-    chaos_state.force_slot_race = False
-    chaos_state.force_timeout_after_commit = False
-    chaos_state.operator_offline = False
-    conn = init_db(reset=True)
-    clinic = ClinicService(conn, chaos_state)
+    old_conn = conn
+    with db_lock(old_conn):
+        old_conn.close()
+        chaos_state.force_slot_race = False
+        chaos_state.force_timeout_after_commit = False
+        chaos_state.operator_offline = False
+        conn = init_db(reset=True)
+        clinic = ClinicService(conn, chaos_state)
     return {"status": "reset"}
 
 

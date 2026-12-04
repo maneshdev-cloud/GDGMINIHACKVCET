@@ -25,3 +25,5 @@ frontend/dist/
 .qodo/
 logs/
 *.log
+# Playwright CLI output (may contain credentials)
+.playwright-cli/

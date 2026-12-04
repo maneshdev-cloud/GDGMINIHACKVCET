@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import sqlite3
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from backend.db import hash_pin, immediate_tx, log_call_event, now_ist_iso, seed_demo_session, verify_pin
+from backend.db import db_lock, hash_pin, immediate_tx, log_call_event, now_ist_iso, seed_demo_session, verify_pin
 from backend.nlu import (
     KB_SYNONYMS,
     STOPWORDS,
@@ -60,10 +63,69 @@ class ClinicService:
     """Single source of truth for identity, knowledge, booking, and handoff workflows."""
 
     _MD_DOCTOR_IDS = ("DOC-MEHTA", "DOC-SHARMA")
+    _MAX_PIN_ATTEMPTS = 5
+    _PIN_LOCKOUT_SECONDS = 300.0
 
     def __init__(self, conn: sqlite3.Connection, chaos: ChaosState | None = None) -> None:
         self.conn = conn
         self.chaos = chaos or ChaosState()
+        self._session_secrets: dict[str, str] = {}
+        self._pin_lock = threading.Lock()
+        self._failed_pin_attempts: dict[str, list[float]] = {}
+
+    def issue_call_secret(self, session_token: str) -> str:
+        """Mint a per-session secret capability held only by the initiating caller browser."""
+        secret = secrets.token_urlsafe(24)
+        with self._pin_lock:
+            self._session_secrets[session_token] = secret
+        return secret
+
+    def verify_call_secret(self, session_token: str | None, candidate: str | None) -> bool:
+        """Constant-time check that caller holds the secret minted for session_token."""
+        if not session_token or not candidate:
+            return False
+        with self._pin_lock:
+            expected = self._session_secrets.get(session_token)
+        return bool(expected and secrets.compare_digest(expected, str(candidate).strip()))
+
+    def _pin_attempt_keys(self, session_token: str | None, norm_phone: str | None) -> list[str]:
+        keys: list[str] = []
+        if norm_phone:
+            keys.append(f"phone:{norm_phone}")
+        if session_token:
+            keys.append(f"sess:{session_token}")
+        return keys
+
+    def _is_pin_locked(self, session_token: str | None, norm_phone: str | None) -> int:
+        """Return remaining lockout seconds (>0) if failed PIN attempts reached threshold."""
+        now = time.monotonic()
+        cutoff = now - self._PIN_LOCKOUT_SECONDS
+        with self._pin_lock:
+            max_retry = 0
+            for key in self._pin_attempt_keys(session_token, norm_phone):
+                hist = [t for t in self._failed_pin_attempts.get(key, []) if t > cutoff]
+                if hist:
+                    self._failed_pin_attempts[key] = hist
+                else:
+                    self._failed_pin_attempts.pop(key, None)
+                if len(hist) >= self._MAX_PIN_ATTEMPTS:
+                    retry = max(1, int(self._PIN_LOCKOUT_SECONDS - (now - hist[0]) + 1))
+                    max_retry = max(max_retry, retry)
+            return max_retry
+
+    def _record_pin_failure(self, session_token: str | None, norm_phone: str | None) -> None:
+        now = time.monotonic()
+        cutoff = now - self._PIN_LOCKOUT_SECONDS
+        with self._pin_lock:
+            for key in self._pin_attempt_keys(session_token, norm_phone):
+                hist = [t for t in self._failed_pin_attempts.get(key, []) if t > cutoff]
+                hist.append(now)
+                self._failed_pin_attempts[key] = hist
+
+    def _clear_pin_failures(self, session_token: str | None, norm_phone: str | None) -> None:
+        with self._pin_lock:
+            for key in self._pin_attempt_keys(session_token, norm_phone):
+                self._failed_pin_attempts.pop(key, None)
 
     # ------------------------------------------------------------------
     # Session & Identity Boundary
@@ -87,17 +149,18 @@ class ClinicService:
             )
 
     def _get_session(self, session_token: str) -> sqlite3.Row:
-        row = self.conn.execute(
-            "SELECT * FROM call_sessions WHERE session_token = ?",
-            (session_token,),
-        ).fetchone()
-        if not row:
-            seed_demo_session(self.conn, session_token, "unknown-room")
+        with db_lock(self.conn):
             row = self.conn.execute(
                 "SELECT * FROM call_sessions WHERE session_token = ?",
                 (session_token,),
             ).fetchone()
-        return row
+            if not row:
+                seed_demo_session(self.conn, session_token, "unknown-room")
+                row = self.conn.execute(
+                    "SELECT * FROM call_sessions WHERE session_token = ?",
+                    (session_token,),
+                ).fetchone()
+            return row
 
     @staticmethod
     def _normalize_phone(phone: str) -> str:
@@ -113,7 +176,8 @@ class ClinicService:
                 "valid_phone": False,
                 "message": "Please ask for a valid 10-digit phone number first.",
             }
-        row = self.conn.execute("SELECT 1 FROM patients WHERE phone = ?", (norm_phone,)).fetchone()
+        with db_lock(self.conn):
+            row = self.conn.execute("SELECT 1 FROM patients WHERE phone = ?", (norm_phone,)).fetchone()
         exists = row is not None
         if session_token:
             log_call_event(
@@ -222,7 +286,7 @@ class ClinicService:
             "verified": True,
             "patient_id": patient_id,
             "patient_name": clean_name,
-            "phone": norm_phone,
+            "phone_last4": norm_phone[-4:],
             "message": f"New patient profile registered and verified for {clean_name}.",
         }
 
@@ -231,11 +295,12 @@ class ClinicService:
         *,
         new_pin: str,
         session_token: str | None = None,
+        call_secret: str | None = None,
         phone: str | None = None,
         patient_id: str | None = None,
         current_pin: str | None = None,
     ) -> dict[str, Any]:
-        """Securely update and PBKDF2-SHA256 re-hash a patient's 4-digit PIN for an active or credentialed patient."""
+        """Securely update and PBKDF2-SHA256 re-hash a patient's 4-digit PIN with anti-bruteforce & session-capability checks."""
         clean_new = re.sub(r"\D", "", str(new_pin or ""))
         if len(clean_new) != 4:
             return {
@@ -247,12 +312,14 @@ class ClinicService:
         target_row: sqlite3.Row | None = None
         verified_by_session = False
 
-        if session_token:
-            sess = self.conn.execute(
-                "SELECT verified_patient_id FROM call_sessions WHERE session_token = ?",
-                (session_token,),
-            ).fetchone()
-            sess_pid = sess["verified_patient_id"] if sess else None
+        # In-call PIN reset without current_pin requires BOTH an active verified session AND its caller-held secret.
+        if session_token and self.verify_call_secret(session_token, call_secret):
+            with db_lock(self.conn):
+                sess = self.conn.execute(
+                    "SELECT verified_patient_id, status FROM call_sessions WHERE session_token = ?",
+                    (session_token,),
+                ).fetchone()
+            sess_pid = sess["verified_patient_id"] if (sess and sess["status"] == "ACTIVE") else None
             if sess_pid:
                 if patient_id and patient_id != sess_pid:
                     return {
@@ -260,45 +327,53 @@ class ClinicService:
                         "error": "FORBIDDEN_OTHER_PATIENT",
                         "message": "Session is verified for a different patient.",
                     }
-                target_row = self.conn.execute(
-                    "SELECT id, name, phone, pin FROM patients WHERE id = ?",
-                    (sess_pid,),
-                ).fetchone()
+                with db_lock(self.conn):
+                    target_row = self.conn.execute(
+                        "SELECT id, name, phone, pin FROM patients WHERE id = ?",
+                        (sess_pid,),
+                    ).fetchone()
                 verified_by_session = target_row is not None
 
         if target_row is None:
             norm_phone = self._normalize_phone(str(phone or ""))
             clean_curr = re.sub(r"\D", "", str(current_pin or ""))
-            if not norm_phone and not patient_id:
+            if not norm_phone or len(norm_phone) < 10 or len(clean_curr) != 4:
                 return {
                     "ok": False,
                     "error": "AUTH_REQUIRED",
-                    "message": "Verify your call session or provide your registered phone number and current PIN.",
+                    "message": "Provide your registered 10-digit phone number and current 4-digit PIN (or reset during your verified active call).",
                 }
-            if norm_phone:
+
+            retry_wait = self._is_pin_locked(session_token, norm_phone)
+            if retry_wait > 0:
+                return {
+                    "ok": False,
+                    "error": "PIN_LOCKED",
+                    "retry_after_seconds": retry_wait,
+                    "message": f"Too many failed PIN attempts. Please wait {retry_wait}s or contact the clinic desk.",
+                }
+
+            with db_lock(self.conn):
                 target_row = self.conn.execute(
                     "SELECT id, name, phone, pin FROM patients WHERE phone = ?",
                     (norm_phone,),
                 ).fetchone()
-            elif patient_id:
-                target_row = self.conn.execute(
-                    "SELECT id, name, phone, pin FROM patients WHERE id = ?",
-                    (patient_id,),
-                ).fetchone()
 
-            if not target_row:
+            if not target_row or not verify_pin(target_row["pin"], clean_curr):
+                self._record_pin_failure(session_token, norm_phone)
+                if session_token:
+                    log_call_event(
+                        self.conn,
+                        session_token,
+                        "pin_reset_denied",
+                        {"phone_tail": norm_phone[-4:] if norm_phone else ""},
+                    )
                 return {
                     "ok": False,
-                    "error": "PATIENT_NOT_FOUND",
-                    "message": "No registered patient matches that phone number.",
+                    "error": "INVALID_CREDENTIALS",
+                    "message": "Phone number or current 4-digit PIN did not match our records.",
                 }
-            if not verified_by_session:
-                if len(clean_curr) != 4 or not verify_pin(target_row["pin"], clean_curr):
-                    return {
-                        "ok": False,
-                        "error": "INVALID_CREDENTIALS",
-                        "message": "Current 4-digit PIN is required and did not match.",
-                    }
+            self._clear_pin_failures(session_token, norm_phone)
 
         new_hash = hash_pin(clean_new)
         with immediate_tx(self.conn):
@@ -339,12 +414,33 @@ class ClinicService:
                 "error": "INVALID_CREDENTIALS",
                 "message": "Please provide a valid 10-digit phone number and 4-digit PIN.",
             }
-        patient = self.conn.execute(
-            "SELECT id, name, phone, pin FROM patients WHERE phone = ?",
-            (norm_phone,),
-        ).fetchone()
+
+        retry_wait = self._is_pin_locked(session_token, norm_phone)
+        if retry_wait > 0:
+            log_call_event(
+                self.conn,
+                session_token,
+                "pin_lockout",
+                {"phone_tail": norm_phone[-4:], "retry_after_seconds": retry_wait},
+            )
+            return {
+                "verified": False,
+                "error": "PIN_LOCKED",
+                "retry_after_seconds": retry_wait,
+                "message": (
+                    "Too many incorrect PIN attempts. For security, verification is locked for 5 minutes—"
+                    "please offer a human desk callback ticket."
+                ),
+            }
+
+        with db_lock(self.conn):
+            patient = self.conn.execute(
+                "SELECT id, name, phone, pin FROM patients WHERE phone = ?",
+                (norm_phone,),
+            ).fetchone()
 
         if not patient or not verify_pin(patient["pin"], clean_pin):
+            self._record_pin_failure(session_token, norm_phone)
             log_call_event(
                 self.conn,
                 session_token,
@@ -356,6 +452,7 @@ class ClinicService:
                 "error": "INVALID_CREDENTIALS",
                 "message": "Phone number or 4-digit PIN did not match our records.",
             }
+        self._clear_pin_failures(session_token, norm_phone)
 
         with immediate_tx(self.conn):
             self.conn.execute(
@@ -616,18 +713,21 @@ class ClinicService:
         query = normalize_multilingual_text((service_or_doctor or "")[:120]).strip().lower()
         date_q = normalize_multilingual_text((date_hint or "")[:120]).strip().lower()
 
-        rows = self.conn.execute(
-            """
-            SELECT s.id AS slot_id, s.doctor_id, d.name AS doctor_name, d.specialty, d.fee_inr,
-                   s.service_type, s.start_iso, s.date_label, s.time_label, s.display_label
-            FROM slots s
-            JOIN doctors d ON d.id = s.doctor_id
-            WHERE s.status = 'OPEN'
-            ORDER BY s.start_iso ASC
-            """
-        ).fetchall()
-
-        all_dates = [r["start_iso"] for r in self.conn.execute("SELECT DISTINCT start_iso FROM slots ORDER BY start_iso ASC").fetchall()]
+        with db_lock(self.conn):
+            rows = self.conn.execute(
+                """
+                SELECT s.id AS slot_id, s.doctor_id, d.name AS doctor_name, d.specialty, d.fee_inr,
+                       s.service_type, s.start_iso, s.date_label, s.time_label, s.display_label
+                FROM slots s
+                JOIN doctors d ON d.id = s.doctor_id
+                WHERE s.status = 'OPEN'
+                ORDER BY s.start_iso ASC
+                """
+            ).fetchall()
+            all_dates = [
+                r["start_iso"]
+                for r in self.conn.execute("SELECT DISTINCT start_iso FROM slots ORDER BY start_iso ASC").fetchall()
+            ]
         resolved_doc_id = parse_doctor_id(query) if query else None
         target_date = resolve_date_target(date_q, all_dates) if date_q else None
         target_time = parse_time_code(date_q) if date_q else None
@@ -707,18 +807,19 @@ class ClinicService:
         if err:
             return err
 
-        rows = self.conn.execute(
-            """
-            SELECT a.id AS appointment_id, a.status, a.service_type, a.slot_id,
-                   d.name AS doctor_name, d.fee_inr, s.date_label, s.time_label, s.start_iso, a.notes
-            FROM appointments a
-            JOIN doctors d ON d.id = a.doctor_id
-            JOIN slots s ON s.id = a.slot_id
-            WHERE a.patient_id = ? AND a.status = 'BOOKED'
-            ORDER BY s.start_iso ASC
-            """,
-            (patient_id,),
-        ).fetchall()
+        with db_lock(self.conn):
+            rows = self.conn.execute(
+                """
+                SELECT a.id AS appointment_id, a.status, a.service_type, a.slot_id,
+                       d.name AS doctor_name, d.fee_inr, s.date_label, s.time_label, s.start_iso, a.notes
+                FROM appointments a
+                JOIN doctors d ON d.id = a.doctor_id
+                JOIN slots s ON s.id = a.slot_id
+                WHERE a.patient_id = ? AND a.status = 'BOOKED'
+                ORDER BY s.start_iso ASC
+                """,
+                (patient_id,),
+            ).fetchall()
         return {
             "ok": True,
             "patient_id": patient_id,
@@ -941,103 +1042,119 @@ class ClinicService:
         if replay:
             return replay
 
-        with immediate_tx(self.conn):
-            appt = self.conn.execute(
-                "SELECT * FROM appointments WHERE id = ?",
-                (clean_appt_id,),
-            ).fetchone()
-            if not appt:
-                return {"ok": False, "db_verified": False, "error": "NOT_FOUND", "message": "Appointment not found."}
-            if appt["patient_id"] != patient_id:
-                log_call_event(
-                    self.conn,
-                    session_token,
-                    "security_denied",
-                    {"attempted_appointment": clean_appt_id, "verified_patient": patient_id},
+        try:
+            with immediate_tx(self.conn):
+                appt = self.conn.execute(
+                    "SELECT * FROM appointments WHERE id = ?",
+                    (clean_appt_id,),
+                ).fetchone()
+                if not appt:
+                    return {"ok": False, "db_verified": False, "error": "NOT_FOUND", "message": "Appointment not found."}
+                if appt["patient_id"] != patient_id:
+                    log_call_event(
+                        self.conn,
+                        session_token,
+                        "security_denied",
+                        {"attempted_appointment": clean_appt_id, "verified_patient": patient_id},
+                    )
+                    return {
+                        "ok": False,
+                        "db_verified": False,
+                        "error": "FORBIDDEN_OTHER_PATIENT",
+                        "message": "Access denied: that appointment belongs to another patient.",
+                    }
+                if appt["status"] != "BOOKED":
+                    return {
+                        "ok": False,
+                        "db_verified": False,
+                        "error": "NOT_ACTIVE",
+                        "message": f"Appointment {clean_appt_id} is currently {appt['status']} and cannot be rescheduled.",
+                    }
+
+                new_slot = self.conn.execute(
+                    """
+                    SELECT s.*, d.name AS doctor_name, d.fee_inr
+                    FROM slots s
+                    JOIN doctors d ON d.id = s.doctor_id
+                    WHERE s.id = ?
+                    """,
+                    (clean_new_slot,),
+                ).fetchone()
+
+                if not new_slot:
+                    return {
+                        "ok": False,
+                        "db_verified": False,
+                        "error": "INVALID_SLOT_ID",
+                        "message": "Requested replacement slot does not exist; existing appointment remains unchanged.",
+                        "alternatives": self._nearest_open_slots(doctor_id=appt["doctor_id"], limit=3),
+                    }
+
+                if self.chaos.consume_slot_race() or new_slot["status"] != "OPEN":
+                    if new_slot["status"] == "OPEN":
+                        self.conn.execute("UPDATE slots SET status = 'BLOCKED' WHERE id = ?", (clean_new_slot,))
+                    alts = self._nearest_open_slots(
+                        doctor_id=new_slot["doctor_id"],
+                        exclude_slot_id=clean_new_slot,
+                        limit=3,
+                    )
+                    return {
+                        "ok": False,
+                        "db_verified": False,
+                        "error": "SLOT_TAKEN",
+                        "message": "The requested new slot became unavailable. Your original appointment is still intact.",
+                        "preserved_appointment_id": clean_appt_id,
+                        "alternatives": alts,
+                    }
+
+                old_slot_id = appt["slot_id"]
+                now = now_ist_iso()
+                self.conn.execute("UPDATE slots SET status = 'OPEN' WHERE id = ?", (old_slot_id,))
+                cur = self.conn.execute(
+                    "UPDATE slots SET status = 'BOOKED' WHERE id = ? AND status = 'OPEN'",
+                    (clean_new_slot,),
                 )
-                return {
-                    "ok": False,
-                    "db_verified": False,
-                    "error": "FORBIDDEN_OTHER_PATIENT",
-                    "message": "Access denied: that appointment belongs to another patient.",
-                }
-            if appt["status"] != "BOOKED":
-                return {
-                    "ok": False,
-                    "db_verified": False,
-                    "error": "NOT_ACTIVE",
-                    "message": f"Appointment {clean_appt_id} is currently {appt['status']} and cannot be rescheduled.",
-                }
-
-            new_slot = self.conn.execute(
-                """
-                SELECT s.*, d.name AS doctor_name, d.fee_inr
-                FROM slots s
-                JOIN doctors d ON d.id = s.doctor_id
-                WHERE s.id = ?
-                """,
-                (clean_new_slot,),
-            ).fetchone()
-
-            if not new_slot:
-                return {
-                    "ok": False,
-                    "db_verified": False,
-                    "error": "INVALID_SLOT_ID",
-                    "message": "Requested replacement slot does not exist; existing appointment remains unchanged.",
-                    "alternatives": self._nearest_open_slots(doctor_id=appt["doctor_id"], limit=3),
-                }
-
-            if self.chaos.consume_slot_race() or new_slot["status"] != "OPEN":
-                if new_slot["status"] == "OPEN":
-                    self.conn.execute("UPDATE slots SET status = 'BLOCKED' WHERE id = ?", (clean_new_slot,))
-                alts = self._nearest_open_slots(
-                    doctor_id=new_slot["doctor_id"],
-                    exclude_slot_id=clean_new_slot,
-                    limit=3,
+                if cur.rowcount != 1:
+                    raise sqlite3.IntegrityError("Concurrent replacement slot conflict")
+                self.conn.execute(
+                    """
+                    UPDATE appointments
+                    SET slot_id = ?, doctor_id = ?, service_type = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_new_slot, new_slot["doctor_id"], new_slot["service_type"], now, clean_appt_id),
                 )
-                return {
-                    "ok": False,
-                    "db_verified": False,
-                    "error": "SLOT_TAKEN",
-                    "message": "The requested new slot became unavailable. Your original appointment is still intact.",
-                    "preserved_appointment_id": clean_appt_id,
-                    "alternatives": alts,
+                receipt = {
+                    "ok": True,
+                    "db_verified": True,
+                    "operation": "reschedule",
+                    "booking_id": clean_appt_id,
+                    "patient_id": patient_id,
+                    "doctor_name": new_slot["doctor_name"],
+                    "service_type": new_slot["service_type"],
+                    "previous_slot_id": old_slot_id,
+                    "slot_id": clean_new_slot,
+                    "date_label": new_slot["date_label"],
+                    "time_label": new_slot["time_label"],
+                    "status": "BOOKED",
                 }
-
-            old_slot_id = appt["slot_id"]
-            now = now_ist_iso()
-            self.conn.execute("UPDATE slots SET status = 'OPEN' WHERE id = ?", (old_slot_id,))
-            self.conn.execute("UPDATE slots SET status = 'BOOKED' WHERE id = ?", (clean_new_slot,))
-            self.conn.execute(
-                """
-                UPDATE appointments
-                SET slot_id = ?, doctor_id = ?, service_type = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (clean_new_slot, new_slot["doctor_id"], new_slot["service_type"], now, clean_appt_id),
-            )
-            receipt = {
-                "ok": True,
-                "db_verified": True,
-                "operation": "reschedule",
-                "booking_id": clean_appt_id,
-                "patient_id": patient_id,
-                "doctor_name": new_slot["doctor_name"],
-                "service_type": new_slot["service_type"],
-                "previous_slot_id": old_slot_id,
-                "slot_id": clean_new_slot,
-                "date_label": new_slot["date_label"],
-                "time_label": new_slot["time_label"],
-                "status": "BOOKED",
+                self.conn.execute(
+                    """
+                    INSERT INTO idempotency_ops (idempotency_key, session_token, operation, status, result_json, created_at)
+                    VALUES (?, ?, 'reschedule', 'COMMITTED', ?, ?)
+                    """,
+                    (clean_idem, session_token, json.dumps(receipt), now),
+                )
+        except sqlite3.IntegrityError:
+            alts = self._nearest_open_slots(limit=3)
+            return {
+                "ok": False,
+                "db_verified": False,
+                "error": "SLOT_TAKEN",
+                "message": "The requested new slot became unavailable before save. Your original appointment is still intact.",
+                "preserved_appointment_id": clean_appt_id,
+                "alternatives": alts,
             }
-            self.conn.execute(
-                """
-                INSERT INTO idempotency_ops (idempotency_key, session_token, operation, status, result_json, created_at)
-                VALUES (?, ?, 'reschedule', 'COMMITTED', ?, ?)
-                """,
-                (clean_idem, session_token, json.dumps(receipt), now),
-            )
 
         if self.chaos.consume_timeout():
             log_call_event(
@@ -1171,23 +1288,24 @@ class ClinicService:
     def get_operation_status(self, session_token: str, idempotency_key: str) -> dict[str, Any]:
         """Reconcile an UNKNOWN timeout by checking committed DB operation + live appointment state."""
         clean_idem = str(idempotency_key or "").strip()
-        op = self.conn.execute(
-            "SELECT * FROM idempotency_ops WHERE idempotency_key = ? AND session_token = ?",
-            (clean_idem, session_token),
-        ).fetchone()
-        if not op:
-            return {
-                "reconciled": True,
-                "committed": False,
-                "db_verified": False,
-                "message": "No committed write found for this request; safe to inform caller it did not go through.",
-            }
+        with db_lock(self.conn):
+            op = self.conn.execute(
+                "SELECT * FROM idempotency_ops WHERE idempotency_key = ? AND session_token = ?",
+                (clean_idem, session_token),
+            ).fetchone()
+            if not op:
+                return {
+                    "reconciled": True,
+                    "committed": False,
+                    "db_verified": False,
+                    "message": "No committed write found for this request; safe to inform caller it did not go through.",
+                }
 
-        receipt = json.loads(op["result_json"])
-        appt = self.conn.execute(
-            "SELECT id, status, slot_id FROM appointments WHERE id = ?",
-            (receipt.get("booking_id"),),
-        ).fetchone()
+            receipt = json.loads(op["result_json"])
+            appt = self.conn.execute(
+                "SELECT id, status, slot_id FROM appointments WHERE id = ?",
+                (receipt.get("booking_id"),),
+            ).fetchone()
         slot_matches = True if "slot_id" not in receipt else bool(appt and appt["slot_id"] == receipt.get("slot_id"))
         verified_live = bool(appt and appt["status"] == receipt.get("status") and slot_matches)
         receipt["reconciled"] = True

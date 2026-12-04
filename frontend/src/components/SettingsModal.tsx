@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, KeyRound, Lock, ShieldCheck, X } from "lucide-react";
 
 interface SettingsModalProps {
   open: boolean;
   sessionToken: string | null;
+  callSecret?: string | null;
   verifiedPatientId: string | null;
   verifiedPatientName?: string | null;
   activePhoneHint?: string | null;
@@ -14,6 +15,7 @@ interface SettingsModalProps {
 export function SettingsModal({
   open,
   sessionToken,
+  callSecret = null,
   verifiedPatientId,
   verifiedPatientName,
   activePhoneHint,
@@ -27,6 +29,11 @@ export function SettingsModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -36,16 +43,20 @@ export function SettingsModal({
     setConfirmPin("");
     setError(null);
     setSuccessMsg(null);
+  }, [open, activePhoneHint]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, activePhoneHint, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
-  const isSessionVerified = Boolean(verifiedPatientId && sessionToken);
+  const isSessionVerified = Boolean(verifiedPatientId && sessionToken && callSecret);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -64,8 +75,9 @@ export function SettingsModal({
     }
 
     const payload: Record<string, string> = { new_pin: cleanNew };
-    if (isSessionVerified && sessionToken && verifiedPatientId) {
+    if (isSessionVerified && sessionToken && verifiedPatientId && callSecret) {
       payload.session_token = sessionToken;
+      payload.call_secret = callSecret;
       payload.patient_id = verifiedPatientId;
     } else {
       const cleanPhone = phone.replace(/\D/g, "").slice(-10);
@@ -151,6 +163,25 @@ export function SettingsModal({
                 : "Enter your registered phone number and current 4-digit PIN below. Raw PINs are never saved in your browser."}
             </p>
           </div>
+
+          {isSessionVerified && (
+            <input
+              type="text"
+              readOnly
+              value={verifiedPatientId ?? ""}
+              autoComplete="username"
+              tabIndex={-1}
+              aria-hidden="true"
+              style={{
+                position: "absolute",
+                width: 1,
+                height: 1,
+                overflow: "hidden",
+                clipPath: "inset(50%)",
+                whiteSpace: "nowrap",
+              }}
+            />
+          )}
 
           {!isSessionVerified && (
             <>

@@ -673,12 +673,17 @@ async def run_simulation(args: argparse.Namespace) -> None:
                 f"{base_url}/api/internal/session/{session_token}/usage",
                 headers=op_headers,
                 json={
-                    "avg_e2e_ms": 145.0,
-                    "p95_e2e_ms": 180.0,
-                    "total_tokens": 0,
+                    "stt_seconds": 0.0,
+                    "tts_chars": 0,
+                    "llm_input_tokens": 0,
+                    "llm_cached_tokens": 0,
+                    "llm_output_tokens": 0,
                     "total_cost_usd": 0.0,
-                    "resolved": True,
-                    "turn_count": 3,
+                    "p50_latency_ms": 145.0,
+                    "p95_latency_ms": 180.0,
+                    "resolved": 1,
+                    "resolution_type": "ZERO_TOKEN_SIM",
+                    "status": "RESOLVED",
                 },
             )
             logger.log(f"TELEMETRY POST usage -> HTTP {usage_resp.status_code}")
