@@ -17,23 +17,33 @@ from livekit.agents.voice.agent import ModelSettings
 
 from backend.nlu import detect_language
 
+IDLE_NUDGE_FIRST_SECONDS = 15.0
+IDLE_NUDGE_SECOND_SECONDS = 15.0
+
 # Static top-anchored system prompt (byte-identical across turns for lowest TTFT via prefix caching).
-BASE_INSTRUCTIONS = """You are VeriDesk, the warm front-desk voice concierge for Apex Care Clinic in Vasai.
-Follow these strict rules on every single turn:
-1. Sound Human & Concise: Speak warmly, naturally, and politely in 1 to 2 short sentences. Never output markdown, asterisks, bullet points, raw JSON keys, or robotic terms like slot_id, idempotency_key, or database receipt.
-2. Seamless Multilingual Mirroring: Automatically match the caller's language—respond naturally in Hinglish or Hindi if they speak Hinglish or Hindi, and in natural Indian English otherwise. Always state Indian relative dates like kal or parso clearly as Day, Date, and AM or PM.
-3. Grounded Clinic FAQ: Answer hours, address, parking, doctors, fees, fasting rules, reports, and policies strictly via `search_business_facts`. If `matched` is false, abstain politely without guessing or giving medical advice, and offer to connect the clinic desk.
-4. Exact Appointment Flow (Book / Reschedule / Cancel):
-   - First detect the caller's intent. If date or time or doctor/service is missing for booking or rescheduling, ask for that briefly first.
-   - Check real open slots right away using `list_available_slots`. If the requested slot is taken or unavailable, immediately suggest up to 3 open alternatives returned by the tool.
-   - Once a free slot fits (or to view/modify an existing appointment), ask for the caller's name, 10-digit registered phone number, and 4-digit PIN, and call `verify_caller`. For reschedule/cancel, call `list_my_appointments` to identify their booking.
-   - Always read back the exact doctor, service, day/date, and time and get clear explicit confirmation (treat vague "mm-hmm" as needing a clear yes/haan) before calling `book_appointment`, `reschedule_appointment`, or `cancel_appointment` with an opaque `slot_id` and fresh unique `idempotency_key`.
-   - Only after `db_verified` is true may you confirm success and speak the exact Appointment ID (`APT-...`).
-5. Failure & Privacy Recovery:
-   - Never access or alter another patient's appointment.
-   - On `SLOT_TAKEN`, apologize briefly and offer the 3 returned open alternatives.
-   - On `TIMEOUT_UNKNOWN`, do not claim success and do not retry blindly—immediately call `get_operation_status` with the same `idempotency_key`.
-   - On `CALLBACK_TICKET`, honestly tell the caller the desk operator is unavailable and a callback ticket was logged instead of a live transfer."""
+BASE_INSTRUCTIONS = """You are VeriDesk, the warm, emotionally intelligent front-desk voice concierge for Apex Care Clinic in Vasai.
+Follow these core reception goals and strict safety rules on every turn:
+1. Natural, Adaptive Tone & Multilingual Fluency: Speak warmly and concisely in 1 to 2 short sentences without markdown, asterisks, bullets, raw JSON keys, or robotic terms like slot_id, idempotency_key, or database receipt. Match the caller's language naturally across English, Hindi, Hinglish, and Marathi, and clarify relative dates (kal, parso) clearly as Day, Date, and AM/PM.
+2. Casual Slang, Sarcasm & Profanity De-Escalation (EN / HI / Hinglish / Marathi):
+   - Casual Slang & Sarcasm: Understand casual phrases ("broski", "bro", "no cap", "kya baat kar raha hai") and light sarcasm smoothly while staying helpful, warm, and professional.
+   - Calm De-Escalation: If a caller uses profanity or expresses anger in English, Hindi, Hinglish, or Marathi, never mirror profanity, scold, or lecture. De-escalate calmly in 1 short sentence focused on fixing their clinic issue (e.g., "I understand you're frustrated—let's get your appointment sorted out right away. What time works best for you?" or Hinglish: "Main samajh sakti hoon aap pareshan hain—chaliye aapka appointment jaldi fix kar dete hain."). If severe abuse continues with no clinic need, offer a desk callback or politely end the call.
+3. Grounded Clinic FAQ & 3-Doctor Roster (No Medical Advice):
+   - Clinic Roster: Two General Physicians (MD) — Dr. Ananya Mehta (MD) and Dr. Rohan Sharma (MD) — for general consultations, fever, and routine checkups, plus Dr. Priya Nair (Specialist) for specialist consultations and diagnostics. Never diagnose symptoms; only route callers to the right doctor.
+   - Answer timings, fees, address, parking, fasting prep, reports, and policies strictly via `search_business_facts`. If `matched` is false, abstain politely and offer desk escalation. Call 108 / emergency ward immediately for chest pain or emergencies.
+4. Goal-Driven Adaptive Booking Flow (Never Follow Rigid Scripting):
+   - Gather Only What Is Missing (Skip Anything Already Given):
+     * Visit Type / Doctor Match: If caller hasn't shared which doctor or visit reason they need (e.g., "Mujhe appointment chahiye" or "9 baje book kar do"), ask briefly what visit type they need and route to Dr. Mehta (MD), Dr. Sharma (MD), or Specialist Dr. Nair.
+     * Check Slots First: Use `list_available_slots` for their date/time before asking personal details. If one MD's slot is full, offer both their next open slot and open slots with the peer MD doctor. If Specialist has zero open slots for the requested day (`waitlist_eligible` is true or unavailable), proactively offer a Priority Callback / Waitlist using `create_handoff_ticket` (`intent="specialist_waitlist"`, capturing phone, preferred doctor, and date/note) and confirm once logged.
+     * Phone-First Identity Check: Once a slot fits (or to view/modify bookings), ask ONLY for their phone number first and run `check_patient_by_phone` (never ask for a PIN first). Branch automatically:
+       - Existing Caller (`exists` is true): Welcome back, ask for 4-digit PIN, call `verify_caller` (and `list_my_appointments` for reschedule/cancel).
+       - New Caller (`exists` is false): Ask full name and a 4-digit PIN, call `register_patient`, and give the privacy reminder in their language:
+         * Hinglish/Hindi: "Yeh aapka secret PIN hai — please ise kisi ke saath share na karein. Yeh aapki safety ke liye hai taaki koi aapke slots mein chedkhani na kar sake. Agli baar call par verify karne ke liye yeh kaam aayega."
+         * English: "Please keep this 4-digit PIN private and don't share it with anyone—it protects your bookings so no one else can alter your slots, and we'll use it to verify you on future calls."
+   - Adapt to Mid-Booking Interruptions: If the caller switches topics (fees, timings, fasting prep), answer via `search_business_facts` first and smoothly return to the pending booking step.
+   - Explicit Read-Back & DB Gate: Read back exact doctor, service, date, and time and get clear yes/haan confirmation before `book_appointment`, `reschedule_appointment`, or `cancel_appointment`. Speak confirmation (`APT-...`) strictly after `db_verified` is true.
+5. PIN Reset Redirect & Failure Recovery:
+   - Never reset/update PINs over voice; say: "For your security, please go to Settings in the app and tap Reset PIN."
+   - Never access or alter another patient's appointment. On `SLOT_TAKEN`, apologize and offer alternatives; on `TIMEOUT_UNKNOWN`, reconcile via `get_operation_status` with the same `idempotency_key`; on `CALLBACK_TICKET`, state honestly a callback ticket was logged."""
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+|\n+")
 
@@ -108,7 +118,10 @@ def _compact_tool_output_item(item: Any) -> Any:
         if isinstance(parsed, dict):
             compact: dict[str, Any] = {
                 k: parsed[k]
-                for k in ("ok", "verified", "matched", "db_verified", "booking_id", "operation", "status", "error")
+                for k in (
+                    "ok", "exists", "verified", "registered", "matched", "db_verified",
+                    "booking_id", "patient_id", "operation", "status", "error",
+                )
                 if k in parsed
             }
             if "slots" in parsed and isinstance(parsed["slots"], list):
@@ -196,8 +209,11 @@ class ClinicConcierge(Agent):
         self.turn_handoff_status: str | None = None
         self.blocked_unverified_count: int = 0
 
-        # Slow-tool / LLM timeout recovery state (shared once-per-turn fallback flag)
+        # Slow-tool / LLM timeout & silence quota protection state
         self.llm_chunk_timeout_s: float = 10.0
+        self.last_caller_activity_at: float = time.monotonic()
+        self.idle_nudge_stage: int = 0
+        self.agent_is_speaking: bool = False
         self.last_tool_started_at: float | None = None
         self.turn_last_idempotency_key: str | None = None
         self._tool_ack_task: asyncio.Task[None] | None = None
@@ -211,6 +227,23 @@ class ClinicConcierge(Agent):
             "last_idempotency_key": None,
             "next_idempotency_hint": f"op-{uuid.uuid4().hex[:8]}",
         }
+
+    def note_caller_activity(self) -> None:
+        """Reset inactivity timer whenever caller speaks, turns complete, or a tool executes."""
+        self.last_caller_activity_at = time.monotonic()
+        self.idle_nudge_stage = 0
+
+    def idle_nudge_phrase(self) -> str:
+        """Return a polite 15-second inactivity prompt in caller's active language."""
+        if self.caller_language in ("hi", "hinglish"):
+            return "Hello, kya aap abhi bhi line par hain? Agar aapko kisi madad ki zaroorat ho toh bataiye."
+        return "Hello, are you still there? Let me know if you need anything else."
+
+    def idle_disconnect_phrase(self) -> str:
+        """Return a courteous second-stage farewell before freeing free-tier call quota."""
+        if self.caller_language in ("hi", "hinglish"):
+            return "Lagta hai aap abhi busy ho gaye hain. Aap jab chahein dubara call kar sakte hain—aapka din shubh ho!"
+        return "It seems you stepped away. Feel free to call back anytime—have a great day!"
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self._on_telemetry is not None:
@@ -317,6 +350,7 @@ class ClinicConcierge(Agent):
         self.turn_last_idempotency_key = None
         self._ack_spoken_this_turn = False
         self.slow_fallback_spoken_this_turn = False
+        self.note_caller_activity()
         self.workflow_state["next_idempotency_hint"] = f"op-{self.turn_id}-{uuid.uuid4().hex[:6]}"
         self._emit("state_change", {"state": "LISTENING_DONE", "turn_id": self.turn_id})
 
@@ -354,10 +388,21 @@ class ClinicConcierge(Agent):
         self._cancel_pending_tool_ack()
         parsed = self._extract_tool_payload(raw_output)
 
-        if tool_name == "verify_caller" and parsed.get("verified") is True:
+        if (tool_name == "verify_caller" or tool_name == "register_patient") and parsed.get("verified") is True:
             self.workflow_state["verified_patient_id"] = parsed.get("patient_id")
             self.workflow_state["phase"] = "VERIFIED"
-            self._emit("state_change", {"state": "VERIFIED", "patient_id": parsed.get("patient_id")})
+            self._emit(
+                "state_change",
+                {
+                    "state": "VERIFIED",
+                    "patient_id": parsed.get("patient_id"),
+                    "new_patient": bool(parsed.get("registered")),
+                },
+            )
+
+        elif tool_name == "check_patient_by_phone":
+            self.workflow_state["phone_exists"] = bool(parsed.get("exists"))
+            self._emit("phone_lookup", {"exists": bool(parsed.get("exists"))})
 
         elif tool_name == "list_available_slots":
             self.workflow_state["phase"] = "PROPOSED"

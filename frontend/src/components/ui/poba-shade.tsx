@@ -283,8 +283,11 @@ const UNIFORMS = {
   timeScale: -0.45,
 }
 
-const TARGET_FRAME_MS = 50 // ~20 fps: smooth slow waves with minimal iGPU load
+const TARGET_FRAME_MS = 50 // ~20 fps on desktop with minimal iGPU load
+const MOBILE_FRAME_MS = 66 // ~15 fps on phones to keep WebRTC audio jitter-free
 const MAX_SHADER_PIXELS = 180_000
+const MAX_MOBILE_SHADER_PIXELS = 110_000
+const MAX_DPR = 1.5
 
 const pendingContextReleases = new WeakMap<HTMLCanvasElement, number>()
 
@@ -403,9 +406,11 @@ export function ShaderBackground({ className }: { className?: string }) {
     const resizeCanvas = () => {
       const rawWidth = Math.max(1, Math.round(bounds.width))
       const rawHeight = Math.max(1, Math.round(bounds.height))
+      const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR)
+      const budget = rawWidth < 768 ? MAX_MOBILE_SHADER_PIXELS : MAX_SHADER_PIXELS
       const pixelScale = Math.min(
-        1,
-        Math.sqrt(MAX_SHADER_PIXELS / Math.max(1, rawWidth * rawHeight)),
+        dpr,
+        Math.sqrt(budget / Math.max(1, rawWidth * rawHeight)),
       )
       const width = Math.max(1, Math.round(rawWidth * pixelScale))
       const height = Math.max(1, Math.round(rawHeight * pixelScale))
@@ -494,12 +499,27 @@ export function ShaderBackground({ className }: { className?: string }) {
         lastNow = null
       }
     }
+    const onPageHide = () => {
+      visible = false
+      if (raf !== 0) {
+        cancelAnimationFrame(raf)
+        raf = 0
+        lastNow = null
+      }
+    }
+    const onPageShow = () => {
+      visible = document.visibilityState === "visible"
+      if (visible) requestRender()
+    }
     document.addEventListener("visibilitychange", onVisibilityChange)
+    window.addEventListener("pagehide", onPageHide)
+    window.addEventListener("pageshow", onPageShow)
 
     function render(now: number) {
       raf = 0
       if (disposed || !visible || !inView) return
-      if (timeAnimated && lastNow !== null && now - lastDrawnAt < TARGET_FRAME_MS) {
+      const frameInterval = bounds.width > 0 && bounds.width < 768 ? MOBILE_FRAME_MS : TARGET_FRAME_MS
+      if (timeAnimated && lastNow !== null && now - lastDrawnAt < frameInterval) {
         requestRender()
         return
       }
@@ -549,6 +569,8 @@ export function ShaderBackground({ className }: { className?: string }) {
       resizeObserver.disconnect()
       intersectionObserver.disconnect()
       document.removeEventListener("visibilitychange", onVisibilityChange)
+      window.removeEventListener("pagehide", onPageHide)
+      window.removeEventListener("pageshow", onPageShow)
       window.removeEventListener("resize", updateLayout)
       if (UNIFORMS.cursorEnabled) {
         window.removeEventListener("pointermove", onPointerMove)

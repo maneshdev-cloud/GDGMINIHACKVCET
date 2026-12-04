@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Wrench, Headphones, Sparkles, RotateCcw, Check, Undo2, Lock, Unlock } from "lucide-react";
+import { Check, Headphones, Lock, RotateCcw, Sparkles, Undo2, Unlock, Wrench } from "lucide-react";
 import type { CallEventItem, OverviewResponse } from "../App.tsx";
 import { Loader } from "./ui/loader.tsx";
 
@@ -192,8 +192,8 @@ export function Operator({
   const presence = deriveOperatorPresence(connected, events, pendingHandoffs.length);
 
   return (
-    <section className="card" aria-labelledby="operator-heading">
-      <div className="card-header">
+    <section className="panel-surface" aria-labelledby="operator-heading">
+      <div className="panel-header">
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <Loader
             size="sm"
@@ -203,11 +203,15 @@ export function Operator({
             variant="blur"
             aria-label={presence.label}
           />
-          <h2 id="operator-heading" className="card-title">
-            <Wrench size={16} color="#2dd4bf" aria-hidden="true" /> Operator Controls
-          </h2>
+          <div>
+            <h2 id="operator-heading" className="panel-title">
+              <Wrench size={16} color="#2dd4bf" aria-hidden="true" /> Operator Console
+            </h2>
+            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>{presence.label}</div>
+          </div>
         </div>
-        <div className="tabs" role="tablist" aria-label="Operator sections">
+
+        <div className="segmented-tabs" role="tablist" aria-label="Operator sections">
           <button
             type="button"
             role="tab"
@@ -240,17 +244,17 @@ export function Operator({
 
       {/* Operator Key Bar */}
       <div className="toggle-row" style={{ flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <span className={`pill ${unlocked ? "green" : "amber"}`}>
             {unlocked ? <Unlock size={12} aria-hidden="true" /> : <Lock size={12} aria-hidden="true" />}
             {unlocked ? "Operator Unlocked" : "Operator Locked"}
           </span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flex: "1 1 220px", justifyContent: "flex-end", flexWrap: "wrap", minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 220px", justifyContent: "flex-end", flexWrap: "wrap", minWidth: 0 }}>
           <input
             type="password"
             className="input"
-            style={{ flex: "1 1 120px", maxWidth: 165, padding: "6px 10px", fontSize: 13 }}
+            style={{ flex: "1 1 130px", maxWidth: 195, padding: "8px 10px" }}
             aria-label="Operator key"
             value={operatorKey}
             onChange={(e) => setOperatorKey(e.target.value)}
@@ -259,7 +263,7 @@ export function Operator({
           <button
             type="button"
             className={`btn ${unlocked ? "" : "primary"}`}
-            style={{ padding: "8px 12px", fontSize: 12.5, minHeight: 40, flexShrink: 0 }}
+            style={{ minHeight: 44, flexShrink: 0 }}
             onClick={() => {
               setOpError(null);
               setUnlocked(!unlocked);
@@ -276,8 +280,8 @@ export function Operator({
           className="event-item"
           role="alert"
           style={{
-            borderColor: "rgba(248, 113, 113, 0.55)",
-            background: "rgba(127, 29, 29, 0.45)",
+            borderColor: "rgba(248, 113, 113, 0.5)",
+            background: "rgba(127, 29, 29, 0.38)",
             color: "#fecaca",
           }}
         >
@@ -286,98 +290,141 @@ export function Operator({
       )}
 
       {tab === "faults" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }} role="tabpanel" aria-label="Failure recovery tests">
-          <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
-            {unlocked
-              ? "Arm safe test conditions to verify error recovery during calls:"
-              : "Enter or use the demo operator key above and click Unlock Operator to manage controls."}
-          </div>
-
-          <div className="toggle-row">
-            <div>
-              <strong>Simulate Taken Slot (Next Booking)</strong>
-              <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                Next slot becomes occupied before saving; VeriDesk offers 3 open alternatives.
-              </div>
+        <div className="operator-faults-grid" role="tabpanel" aria-label="Failure recovery tests">
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.45 }}>
+              {unlocked
+                ? "Arm deterministic chaos faults to test race-condition recovery and idempotent reconciliation live:"
+                : "Unlock operator controls above to manage chaos switches or reset synthetic clinic data."}
             </div>
+
+            <div className="toggle-row">
+              <div>
+                <strong>Simulate Taken Slot (Next Booking)</strong>
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  Marks the requested slot taken before commit; VeriDesk surfaces 3 open alternatives.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={chaos.force_slot_race}
+                aria-label="Simulate Taken Slot"
+                className={`btn ${chaos.force_slot_race ? "danger" : ""}`}
+                disabled={busy || !unlocked}
+                onClick={() => toggleChaos({ force_slot_race: !chaos.force_slot_race })}
+              >
+                {chaos.force_slot_race ? "Armed" : "Arm"}
+              </button>
+            </div>
+
+            <div className="toggle-row">
+              <div>
+                <strong>Simulate Delayed Reply After Save</strong>
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  Commits atomically in SQLite then returns <code>TIMEOUT_UNKNOWN</code>; VeriDesk reconciles cleanly.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={chaos.force_timeout_after_commit}
+                aria-label="Simulate Delayed Reply After Save"
+                className={`btn ${chaos.force_timeout_after_commit ? "danger" : ""}`}
+                disabled={busy || !unlocked}
+                onClick={() => toggleChaos({ force_timeout_after_commit: !chaos.force_timeout_after_commit })}
+              >
+                {chaos.force_timeout_after_commit ? "Armed" : "Arm"}
+              </button>
+            </div>
+
+            <div className="toggle-row">
+              <div>
+                <strong>Desk Operator Offline</strong>
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
+                  Forces escalations to create an honest callback ticket rather than promising live pickup.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={chaos.operator_offline}
+                aria-label="Desk Operator Offline"
+                className={`btn ${chaos.operator_offline ? "danger" : ""}`}
+                disabled={busy || !unlocked}
+                onClick={() => toggleChaos({ operator_offline: !chaos.operator_offline })}
+              >
+                {chaos.operator_offline ? "Offline" : "Online"}
+              </button>
+            </div>
+
             <button
               type="button"
-              role="switch"
-              aria-checked={chaos.force_slot_race}
-              aria-label="Simulate Taken Slot"
-              className={`btn ${chaos.force_slot_race ? "danger" : ""}`}
+              className="btn subtle"
+              onClick={resetDb}
               disabled={busy || !unlocked}
-              onClick={() => toggleChaos({ force_slot_race: !chaos.force_slot_race })}
+              style={{ marginTop: 4, alignSelf: "flex-start" }}
             >
-              {chaos.force_slot_race ? "Armed" : "Arm"}
+              <RotateCcw size={14} aria-hidden="true" /> Reset Demo Clinic Records
             </button>
           </div>
 
-          <div className="toggle-row">
-            <div>
-              <strong>Simulate Delayed Reply After Save</strong>
-              <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                System saves safely then delays reply; VeriDesk checks saved status without double-booking.
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={chaos.force_timeout_after_commit}
-              aria-label="Simulate Delayed Reply After Save"
-              className={`btn ${chaos.force_timeout_after_commit ? "danger" : ""}`}
-              disabled={busy || !unlocked}
-              onClick={() => toggleChaos({ force_timeout_after_commit: !chaos.force_timeout_after_commit })}
-            >
-              {chaos.force_timeout_after_commit ? "Armed" : "Arm"}
-            </button>
-          </div>
-
-          <div className="toggle-row">
-            <div>
-              <strong>Desk Operator Offline</strong>
-              <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                When offline, escalations create a callback ticket instead of promising a live transfer.
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={chaos.operator_offline}
-              aria-label="Desk Operator Offline"
-              className={`btn ${chaos.operator_offline ? "danger" : ""}`}
-              disabled={busy || !unlocked}
-              onClick={() => toggleChaos({ operator_offline: !chaos.operator_offline })}
-            >
-              {chaos.operator_offline ? "Offline" : "Online"}
-            </button>
-          </div>
-
-          <button
-            type="button"
-            className="btn"
-            onClick={resetDb}
-            disabled={busy || !unlocked}
-            style={{ marginTop: 4 }}
+          <aside
+            style={{
+              padding: 18,
+              borderRadius: 12,
+              border: "1px solid var(--line-hairline)",
+              background: "var(--surface-800)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 14,
+              alignSelf: "start",
+            }}
+            aria-label="Verification and recovery protocol"
           >
-            <RotateCcw size={14} aria-hidden="true" /> Reset Demo Clinic Records
-          </button>
+            <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--ink-primary)" }}>
+              Verification &amp; Recovery Protocol
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ padding: "11px 12px", borderRadius: 9, background: "rgba(255,255,255,0.025)", border: "1px solid var(--line-subtle)" }}>
+                <div className="mono" style={{ fontSize: 11.5, color: "#fbbf24", fontWeight: 600 }}>SLOT_TAKEN</div>
+                <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3, lineHeight: 1.45 }}>
+                  Aborts the conflicting insert cleanly and returns the next 3 open slots for caller confirmation.
+                </div>
+              </div>
+
+              <div style={{ padding: "11px 12px", borderRadius: 9, background: "rgba(255,255,255,0.025)", border: "1px solid var(--line-subtle)" }}>
+                <div className="mono" style={{ fontSize: 11.5, color: "#38bdf8", fontWeight: 600 }}>TIMEOUT_UNKNOWN</div>
+                <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3, lineHeight: 1.45 }}>
+                  Holds spoken confirmation until <code>get_operation_status</code> verifies the idempotency key in SQLite.
+                </div>
+              </div>
+
+              <div style={{ padding: "11px 12px", borderRadius: 9, background: "rgba(255,255,255,0.025)", border: "1px solid var(--line-subtle)" }}>
+                <div className="mono" style={{ fontSize: 11.5, color: "#2dd4bf", fontWeight: 600 }}>CALLBACK_TICKET</div>
+                <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3, lineHeight: 1.45 }}>
+                  When no desk coordinator is live, logs a callback ticket with full call summary instead of a dead transfer.
+                </div>
+              </div>
+            </div>
+          </aside>
         </div>
       )}
 
       {tab === "handoff" && (
         <div className="scroll-box" role="tabpanel" aria-label="Human handoff console">
           {(overview?.handoff_tickets ?? []).length === 0 ? (
-            <div className="event-item" style={{ color: "var(--muted)" }}>
+            <div className="event-item" style={{ color: "var(--ink-muted)" }}>
               <Headphones size={14} style={{ verticalAlign: "middle", marginRight: 6 }} aria-hidden="true" />
-              Escalated calls with caller summary will appear here.
+              Escalated calls with structured caller context appear here.
             </div>
           ) : (
             (overview?.handoff_tickets ?? []).map((t) => (
               <div key={t.id} className="event-item">
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                   <strong>
-                    {t.id} · {t.summary?.patient_name ?? "Unverified Caller"}
+                    <span className="mono">{t.id}</span> · {t.summary?.patient_name ?? "Unverified Caller"}
                   </strong>
                   <span
                     className={`pill ${
@@ -387,11 +434,11 @@ export function Operator({
                     {t.status}
                   </span>
                 </div>
-                <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--text)" }}>
+                <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--ink-secondary)" }}>
                   <strong>Intent:</strong> {t.intent} · <strong>Reason:</strong> {t.reason}
                 </div>
                 {t.summary?.summary_points && t.summary.summary_points.length > 0 && (
-                  <ul style={{ margin: "6px 0", paddingLeft: 16, fontSize: 12, color: "var(--muted)" }}>
+                  <ul style={{ margin: "6px 0", paddingLeft: 16, fontSize: 12, color: "var(--ink-secondary)" }}>
                     {t.summary.summary_points.map((pt, i) => (
                       <li key={i}>{pt}</li>
                     ))}
@@ -404,7 +451,7 @@ export function Operator({
                     disabled={busy || !unlocked}
                     onClick={() => acceptHandoff(t.id)}
                   >
-                    <Headphones size={13} aria-hidden="true" /> Accept & Join Voice Call
+                    <Headphones size={13} aria-hidden="true" /> Accept &amp; Join Voice Call
                   </button>
                 )}
               </div>
@@ -420,21 +467,22 @@ export function Operator({
             className="btn primary"
             disabled={busy || !unlocked}
             onClick={runAnalyzer}
+            style={{ alignSelf: "flex-start" }}
           >
-            <Sparkles size={14} aria-hidden="true" /> Find Gaps & Draft Fixes
+            <Sparkles size={14} aria-hidden="true" /> Find Gaps &amp; Draft Fixes
           </button>
 
           <div className="scroll-box">
             {(overview?.proposals ?? []).length === 0 ? (
-              <div className="event-item" style={{ color: "var(--muted)" }}>
-                Ask an unanswered clinic question or escalate a call, then click above to draft a reviewed knowledge update.
+              <div className="event-item" style={{ color: "var(--ink-muted)" }}>
+                Ask an unanswered clinic question or escalate a call, then click above to draft a reviewed KB improvement.
               </div>
             ) : (
               (overview?.proposals ?? []).map((p) => (
                 <div key={p.id} className="event-item">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
                     <strong>
-                      {p.id} · {p.cluster_theme}
+                      <span className="mono">{p.id}</span> · {p.cluster_theme}
                     </strong>
                     <span
                       className={`pill ${
@@ -444,19 +492,19 @@ export function Operator({
                       {p.status}
                     </span>
                   </div>
-                  <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
-                    Topic: <code>{p.target_id}</code> · Test Score:{" "}
-                    <strong>{(p.baseline_score * 100).toFixed(0)}%</strong> →{" "}
-                    <strong style={{ color: "var(--green)" }}>{(p.candidate_score * 100).toFixed(0)}%</strong>
+                  <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 4 }}>
+                    Topic: <code>{p.target_id}</code> · Eval Score:{" "}
+                    <strong className="mono">{(p.baseline_score * 100).toFixed(0)}%</strong> →{" "}
+                    <strong className="mono" style={{ color: "var(--mint-300)" }}>{(p.candidate_score * 100).toFixed(0)}%</strong>
                   </div>
                   <pre
                     style={{
-                      margin: "6px 0",
+                      margin: "8px 0",
                       whiteSpace: "pre-wrap",
-                      color: "#e2e8f0",
-                      background: "rgba(2, 6, 23, 0.72)",
-                      border: "1px solid var(--border)",
-                      padding: 8,
+                      color: "#bbf7d0",
+                      background: "rgba(6, 78, 59, 0.20)",
+                      border: "1px solid rgba(52, 211, 153, 0.25)",
+                      padding: 10,
                       borderRadius: 8,
                     }}
                   >
@@ -470,7 +518,7 @@ export function Operator({
                         disabled={busy || !unlocked}
                         onClick={() => handleProposal(p.id, "approve")}
                       >
-                        <Check size={13} aria-hidden="true" /> Approve & Apply
+                        <Check size={13} aria-hidden="true" /> Approve &amp; Apply
                       </button>
                     )}
                     {p.status === "APPROVED" && (

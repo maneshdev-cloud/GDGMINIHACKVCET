@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
+import threading
+import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -54,12 +58,35 @@ def search_business_facts(
 
 
 @mcp.tool()
+def check_patient_by_phone(
+    phone: Annotated[str, Field(min_length=7, max_length=24)],
+) -> dict[str, Any]:
+    """Check whether a caller's phone number is already registered without revealing private details before PIN check."""
+    return clinic.check_patient_by_phone(phone=phone, session_token=_active_session_token())
+
+
+@mcp.tool()
 def verify_caller(
     phone: Annotated[str, Field(min_length=7, max_length=24)],
     pin: Annotated[str, Field(min_length=4, max_length=8)],
 ) -> dict[str, Any]:
-    """Verify caller identity using their 10-digit registered phone number and 4-digit PIN before accessing or changing bookings."""
+    """Verify an existing caller's identity using their 10-digit registered phone number and 4-digit PIN."""
     return clinic.verify_caller(session_token=_active_session_token(), phone=phone, pin=pin)
+
+
+@mcp.tool()
+def register_patient(
+    name: Annotated[str, Field(min_length=2, max_length=80)],
+    phone: Annotated[str, Field(min_length=7, max_length=24)],
+    pin: Annotated[str, Field(min_length=4, max_length=8)],
+) -> dict[str, Any]:
+    """Register a new patient with full name, 10-digit phone, and 4-digit PIN (hashed with PBKDF2-SHA256) and verify this session."""
+    return clinic.register_patient(
+        session_token=_active_session_token(),
+        name=name,
+        phone=phone,
+        pin=pin,
+    )
 
 
 @mcp.tool()
@@ -142,13 +169,19 @@ def create_handoff_ticket(
     reason: Annotated[str, Field(min_length=2, max_length=200)],
     intent: Annotated[str, Field(min_length=2, max_length=100)],
     summary_points: Annotated[list[str], Field(max_length=6)],
+    preferred_doctor: Annotated[str, Field(max_length=80)] = "",
+    caller_phone: Annotated[str, Field(max_length=24)] = "",
+    preferred_date: Annotated[str, Field(max_length=64)] = "",
 ) -> dict[str, Any]:
-    """Escalate the call to a human clinic operator with concise context, or create a callback ticket if operator is offline."""
+    """Escalate to a human coordinator or log a priority specialist waitlist callback ticket in SQLite."""
     return clinic.create_handoff_ticket(
         session_token=_active_session_token(),
         reason=reason,
         intent=intent,
         summary_points=[str(pt)[:180] for pt in summary_points[:5]],
+        preferred_doctor=preferred_doctor,
+        caller_phone=caller_phone,
+        preferred_date=preferred_date,
     )
 
 
@@ -208,7 +241,139 @@ async def lifespan(_app: FastAPI):
         yield
 
 
+MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MB hard payload cap
+RATE_WINDOW_SEC = 60.0
+RATE_LIMIT_STRICT = 20
+RATE_LIMIT_STANDARD = 60
+_INTERNAL_PREFIX = "/api/internal/"
+_POLL_PREFIXES = ("/api/overview", "/api/session/")
+RATE_LIMIT_INTERNAL = 240
+RATE_LIMIT_POLL = 120
+_STRICT_PREFIXES = (
+    "/api/call/start",
+    "/api/token",
+    "/api/patient",
+    "/api/chaos",
+    "/api/operator",
+    "/api/handoff",
+    "/api/improvements",
+    "/api/demo",
+)
+
+_rate_lock = threading.Lock()
+_rate_buckets: dict[tuple[str, str], deque[float]] = {}
+
+
+def _rate_limiting_enabled() -> bool:
+    override = os.getenv("VERIDESK_RATE_LIMIT_ENABLED", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    return "PYTEST_CURRENT_TEST" not in os.environ
+
+
+def reset_rate_limiter() -> None:
+    """Clear in-memory sliding-window buckets (primarily for deterministic testing)."""
+    with _rate_lock:
+        _rate_buckets.clear()
+
+
+class _PayloadTooLargeError(Exception):
+    """Raised when streamed request body chunks exceed MAX_REQUEST_BODY_BYTES."""
+
+
+class TrafficGuardMiddleware:
+    """Pure ASGI sliding-window per-IP rate limiter + 1 MB request size guard."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method") == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+        raw_cl = headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                if int(raw_cl) > MAX_REQUEST_BODY_BYTES:
+                    resp = JSONResponse({"detail": "Request payload too large (max 1 MB)."}, status_code=413)
+                    await resp(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+
+        path = scope.get("path", "")
+        method = scope.get("method", "GET")
+        if _rate_limiting_enabled():
+            if path.startswith(_INTERNAL_PREFIX):
+                bucket, limit = "internal", RATE_LIMIT_INTERNAL
+            elif path.startswith(_STRICT_PREFIXES):
+                bucket, limit = "strict", RATE_LIMIT_STRICT
+            elif method == "GET" and path.startswith(_POLL_PREFIXES):
+                bucket, limit = "poll", RATE_LIMIT_POLL
+            elif path.startswith(("/mcp", "/api/")):
+                bucket, limit = "standard", RATE_LIMIT_STANDARD
+            else:
+                bucket, limit = "", 0
+
+            if limit > 0:
+                client = scope.get("client")
+                client_ip = client[0] if client and len(client) > 0 else "unknown"
+                now = time.monotonic()
+                cutoff = now - RATE_WINDOW_SEC
+                with _rate_lock:
+                    dq = _rate_buckets.get((client_ip, bucket))
+                    if dq is None:
+                        if len(_rate_buckets) >= 2048:
+                            stale_keys = [k for k, q in _rate_buckets.items() if not q or q[-1] <= cutoff]
+                            for sk in stale_keys:
+                                _rate_buckets.pop(sk, None)
+                        dq = deque()
+                        _rate_buckets[(client_ip, bucket)] = dq
+                    while dq and dq[0] <= cutoff:
+                        dq.popleft()
+                    if len(dq) >= limit:
+                        retry_after = max(1, int(math.ceil(RATE_WINDOW_SEC - (now - dq[0]))))
+                        resp = JSONResponse(
+                            {"detail": "Too many requests. Please slow down and try again."},
+                            status_code=429,
+                            headers={"Retry-After": str(retry_after)},
+                        )
+                        await resp(scope, receive, send)
+                        return
+                    dq.append(now)
+
+        total_bytes = 0
+        response_started = False
+
+        async def guarded_receive() -> dict[str, Any]:
+            nonlocal total_bytes
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                total_bytes += len(msg.get("body", b""))
+                if total_bytes > MAX_REQUEST_BODY_BYTES:
+                    raise _PayloadTooLargeError()
+            return msg
+
+        async def tracked_send(msg: dict[str, Any]) -> None:
+            nonlocal response_started
+            if msg.get("type") == "http.response.start":
+                response_started = True
+            await send(msg)
+
+        try:
+            await self.app(scope, guarded_receive, tracked_send)
+        except _PayloadTooLargeError:
+            if not response_started:
+                resp = JSONResponse({"detail": "Request payload too large (max 1 MB)."}, status_code=413)
+                await resp(scope, receive, send)
+
+
 app = FastAPI(title="VeriDesk Backend & MCP", lifespan=lifespan)
+app.add_middleware(TrafficGuardMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins(),
@@ -249,6 +414,14 @@ class ChaosUpdate(BaseModel):
     force_slot_race: bool = False
     force_timeout_after_commit: bool = False
     operator_offline: bool = False
+
+
+class PatientPinResetRequest(BaseModel):
+    new_pin: str = Field(..., min_length=4, max_length=8)
+    session_token: str | None = Field(default=None, max_length=128)
+    patient_id: str | None = Field(default=None, max_length=32)
+    phone: str | None = Field(default=None, max_length=24)
+    current_pin: str | None = Field(default=None, max_length=8)
 
 
 class EventIngest(BaseModel):
@@ -329,7 +502,7 @@ def health() -> dict[str, Any]:
 
 
 @app.post("/api/call/start")
-def start_call() -> dict[str, Any]:
+def start_call(dry_run: bool = False) -> dict[str, Any]:
     session_token = f"sess-{uuid.uuid4().hex[:10]}"
     room_name = f"veridesk-{uuid.uuid4().hex[:8]}"
     status = get_provider_status()
@@ -340,13 +513,18 @@ def start_call() -> dict[str, Any]:
         llm_provider=status["llm_provider"],
     )
     url, _, _ = _livekit_env()
-    if not _livekit_ready():
+    if dry_run or not _livekit_ready():
         return {
             "session_token": session_token,
             "room_name": room_name,
             "url": None,
             "token": None,
-            "warning": "Set LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET in .env to connect WebRTC audio.",
+            "zero_token": dry_run,
+            "warning": (
+                None
+                if dry_run
+                else "Set LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET in .env to connect WebRTC audio."
+            ),
         }
 
     token = _mint_token(
@@ -449,9 +627,14 @@ def overview() -> dict[str, Any]:
         proposals.append(item)
 
     active_cfg = conn.execute("SELECT version_id FROM config_versions WHERE active = 1").fetchone()
+    doctors = [
+        dict(r)
+        for r in conn.execute("SELECT id, name, specialty, default_service, fee_inr FROM doctors ORDER BY id ASC").fetchall()
+    ]
 
     return {
         "providers": get_provider_status(),
+        "doctors": doctors,
         "metrics": {
             "total_calls": total_calls,
             "resolved_calls": resolved_calls,
@@ -468,7 +651,30 @@ def overview() -> dict[str, Any]:
         "handoff_tickets": handoffs,
         "proposals": proposals,
         "active_config_version": active_cfg["version_id"] if active_cfg else "v1",
+        "active_session_token": sessions[0]["session_token"] if sessions else None,
     }
+
+
+@app.post("/api/patient/reset-pin")
+def reset_patient_pin(body: PatientPinResetRequest) -> dict[str, Any]:
+    res = clinic.reset_patient_pin(
+        new_pin=body.new_pin,
+        session_token=body.session_token,
+        patient_id=body.patient_id,
+        phone=body.phone,
+        current_pin=body.current_pin,
+    )
+    if not res.get("ok"):
+        err = res.get("error", "")
+        status_code = (
+            404
+            if err == "PATIENT_NOT_FOUND"
+            else 401
+            if err in ("AUTH_REQUIRED", "INVALID_CREDENTIALS", "FORBIDDEN_OTHER_PATIENT")
+            else 400
+        )
+        raise HTTPException(status_code=status_code, detail=res.get("message", "Unable to reset PIN."))
+    return res
 
 
 @app.get("/api/config/active")

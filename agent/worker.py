@@ -15,7 +15,12 @@ from livekit.agents.llm.mcp import MCPServerHTTP, MCPToolOptions, MCPToolset
 from livekit.agents.llm.tool_context import ToolFlag
 from livekit.agents.metrics.usage import LLMModelUsage, STTModelUsage, TTSModelUsage
 
-from agent.concierge import ClinicConcierge, prune_chat_context
+from agent.concierge import (
+    IDLE_NUDGE_FIRST_SECONDS,
+    IDLE_NUDGE_SECOND_SECONDS,
+    ClinicConcierge,
+    prune_chat_context,
+)
 from agent.providers import (
     build_llm,
     build_stt,
@@ -38,7 +43,9 @@ for _no_proxy_var in ("NO_PROXY", "no_proxy"):
 
 ALLOWED_MCP_TOOLS = [
     "search_business_facts",
+    "check_patient_by_phone",
     "verify_caller",
+    "register_patient",
     "list_available_slots",
     "list_my_appointments",
     "book_appointment",
@@ -221,9 +228,19 @@ async def entrypoint(ctx: JobContext) -> None:
             if not getattr(m, "cancelled", False):
                 turn_timing["tts_ttfb_ms"] = round(float(m.ttfb) * 1000.0, 1)
 
+    user_is_speaking = False
+
     @session.on("user_state_changed")
     def _on_user_state(ev: Any) -> None:
-        if getattr(ev, "old_state", None) == "speaking" and getattr(ev, "new_state", None) == "listening":
+        nonlocal user_is_speaking
+        old_st = getattr(ev, "old_state", None)
+        new_st = getattr(ev, "new_state", None)
+        if new_st == "speaking":
+            user_is_speaking = True
+            agent.note_caller_activity()
+        elif old_st == "speaking" and new_st == "listening":
+            user_is_speaking = False
+            agent.note_caller_activity()
             turn_timing["user_ended_at"] = time.perf_counter()
             turn_timing["llm_ttft_ms"] = None
             turn_timing["mcp_db_ms"] = None
@@ -231,7 +248,11 @@ async def entrypoint(ctx: JobContext) -> None:
 
     @session.on("agent_state_changed")
     def _on_agent_state(ev: Any) -> None:
-        if getattr(ev, "new_state", None) == "speaking" and turn_timing["user_ended_at"] is not None:
+        new_st = getattr(ev, "new_state", None)
+        agent.agent_is_speaking = new_st in ("speaking", "thinking")
+        if new_st == "listening" and agent.idle_nudge_stage == 0:
+            agent.last_caller_activity_at = time.monotonic()
+        if new_st == "speaking" and turn_timing["user_ended_at"] is not None:
             turn_ms = round((time.perf_counter() - turn_timing["user_ended_at"]) * 1000.0, 1)
             turn_timing["user_ended_at"] = None
             latencies_ms.append(turn_ms)
@@ -267,6 +288,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     @session.on("function_tools_executed")
     def _on_tools(ev: Any) -> None:
+        agent.note_caller_activity()
         if agent.last_tool_started_at is not None:
             mcp_ms = round((time.perf_counter() - agent.last_tool_started_at) * 1000.0, 1)
             turn_timing["mcp_db_ms"] = round((turn_timing["mcp_db_ms"] or 0.0) + mcp_ms, 1)
@@ -388,21 +410,58 @@ async def entrypoint(ctx: JobContext) -> None:
                 except Exception:
                     pass
 
+    async def _idle_silence_watcher() -> None:
+        """Gently nudge silent callers after 15s and gracefully close on second 15s inactivity to save quota."""
+        while not watcher_closed:
+            await asyncio.sleep(0.5)
+            if watcher_closed or user_is_speaking or agent.agent_is_speaking or agent.last_tool_started_at is not None:
+                continue
+            elapsed = time.monotonic() - agent.last_caller_activity_at
+            if agent.idle_nudge_stage == 0 and elapsed >= IDLE_NUDGE_FIRST_SECONDS:
+                agent.idle_nudge_stage = 1
+                agent.last_caller_activity_at = time.monotonic()
+                emit_telemetry("idle_nudge", {"stage": 1, "elapsed_s": round(elapsed, 1)}, agent.turn_id)
+                try:
+                    session.say(agent.idle_nudge_phrase(), add_to_chat_ctx=False, allow_interruptions=True)
+                except Exception:
+                    pass
+            elif agent.idle_nudge_stage == 1 and elapsed >= IDLE_NUDGE_SECOND_SECONDS:
+                agent.idle_nudge_stage = 2
+                emit_telemetry("idle_disconnect", {"stage": 2, "reason": "caller_idle_timeout"}, agent.turn_id)
+                try:
+                    session.say(agent.idle_disconnect_phrase(), add_to_chat_ctx=False, allow_interruptions=True)
+                except Exception:
+                    pass
+                await asyncio.sleep(3.5)
+                if agent.idle_nudge_stage == 2 and not watcher_closed:
+                    try:
+                        await session.aclose()
+                    except Exception:
+                        pass
+                    try:
+                        await ctx.room.disconnect()
+                    except Exception:
+                        pass
+                    break
+
     watcher_task = asyncio.create_task(_stuck_tool_watcher())
+    idle_watcher_task = asyncio.create_task(_idle_silence_watcher())
 
     async def _shutdown_cleanup() -> None:
         nonlocal watcher_closed
         watcher_closed = True
-        if not watcher_task.done():
-            watcher_task.cancel()
+        for task in (watcher_task, idle_watcher_task):
+            if not task.done():
+                task.cancel()
         await _flush_final_usage()
 
     @session.on("close")
     def _on_close(_ev: Any) -> None:
         nonlocal watcher_closed
         watcher_closed = True
-        if not watcher_task.done():
-            watcher_task.cancel()
+        for task in (watcher_task, idle_watcher_task):
+            if not task.done():
+                task.cancel()
         asyncio.create_task(_flush_final_usage())
 
     ctx.add_shutdown_callback(_shutdown_cleanup)

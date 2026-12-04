@@ -1,4 +1,7 @@
-import { BarChart3, Clock, DollarSign, ShieldCheck } from "lucide-react";
+import { useRef } from "react";
+import { useGSAP } from "@gsap/react";
+import { gsap } from "gsap";
+import { BarChart3, Clock, ShieldCheck } from "lucide-react";
 import type { CallEventItem, LatencyWaterfall, OverviewResponse, SessionDetail } from "../App.tsx";
 
 interface MetricsPanelProps {
@@ -15,7 +18,10 @@ function percentile(values: number[], p: number): number | null {
   return Math.round(sorted[idx]);
 }
 
+const TARGET_TURN_MS = 2000;
+
 export function MetricsPanel({ sessionDetail, events, overview, clientLatencies }: MetricsPanelProps) {
+  const containerRef = useRef<HTMLElement>(null);
   const metrics = overview?.metrics;
   const clientP50 = percentile(clientLatencies, 50);
   const clientP95 = percentile(clientLatencies, 95);
@@ -30,93 +36,257 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
   const latestClientAudio = clientLatencies.length ? clientLatencies[clientLatencies.length - 1] : null;
   const formatMs = (v: number | null | undefined) => (v !== null && v !== undefined ? `${Math.round(v)} ms` : "—");
 
+  const stages = [
+    { key: "stt", label: "Speech-to-Text (STT)", value: latestTiming?.stt_ms, color: "#38bdf8" },
+    { key: "eou", label: "End-of-Utterance (EOU)", value: latestTiming?.eou_ms, color: "#60a5fa" },
+    { key: "llm", label: "LLM First Token (TTFT)", value: latestTiming?.llm_ttft_ms, color: "#2dd4bf" },
+    { key: "db", label: "MCP + SQLite Commit", value: latestTiming?.mcp_db_ms, color: "#34d399" },
+    { key: "tts", label: "Voice Synth (TTS TTFB)", value: latestTiming?.tts_ttfb_ms, color: "#a78bfa" },
+  ];
+
+  const turnTotal = latestClientAudio ?? latestTiming?.turn_ms ?? null;
+  const maxStageScale = Math.max(
+    TARGET_TURN_MS,
+    turnTotal ?? 0,
+    ...stages.map((s) => Number(s.value ?? 0)),
+  );
+
+  useGSAP(
+    () => {
+      const mm = gsap.matchMedia();
+      mm.add("(prefers-reduced-motion: no-preference)", () => {
+        gsap.fromTo(
+          ".waterfall-fill",
+          { scaleX: 0 },
+          { scaleX: 1, duration: 0.45, stagger: 0.05, ease: "power2.out", transformOrigin: "left center" },
+        );
+      });
+      return () => mm.revert();
+    },
+    { scope: containerRef, dependencies: [latestTiming, latestClientAudio] },
+  );
+
   return (
-    <section className="card" aria-labelledby="metrics-heading">
-      <div className="card-header">
-        <h2 id="metrics-heading" className="card-title">
-          <BarChart3 size={16} color="#2dd4bf" aria-hidden="true" /> Metrics & Cost
-        </h2>
+    <section ref={containerRef} className="panel-surface" aria-labelledby="metrics-heading">
+      <div className="panel-header">
+        <div>
+          <h2 id="metrics-heading" className="panel-title">
+            <BarChart3 size={17} color="#2dd4bf" aria-hidden="true" /> Telemetry, Cost &amp; Latency
+          </h2>
+          <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 3 }}>
+            Real-time call resolution unit economics and proof-gate integrity across SQLite telemetry.
+          </div>
+        </div>
         <span className="pill green">
-          <ShieldCheck size={12} aria-hidden="true" /> False confirmations: {metrics?.false_confirmations ?? 0}
+          <ShieldCheck size={12} aria-hidden="true" /> Gate Violations: {metrics?.false_confirmations ?? 0}
         </span>
       </div>
 
-      <div className="metrics-grid">
-        <div className="metric-box">
-          <div className="metric-label">Cost per Successfully Resolved Call</div>
-          <div className="metric-value" style={{ color: "var(--green)", display: "flex", alignItems: "center", gap: 4 }}>
-            <DollarSign size={16} aria-hidden="true" />
-            {costPerResolved !== null && costPerResolved !== undefined ? costPerResolved.toFixed(5) : "—"}
-          </div>
-          <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-            Resolved calls: {metrics?.resolved_calls ?? 0} / {metrics?.total_calls ?? 0} (Total: $
-            {(metrics?.total_cost_usd ?? 0).toFixed(4)})
-          </div>
+      {/* Asymmetric Bento KPI Strip */}
+      <div className="bento-kpis">
+        <div className="kpi-tile">
+          <span className="kpi-label">Cost / Resolved Call</span>
+          <span className="kpi-number" style={{ color: "var(--mint-300)" }}>
+            {costPerResolved !== null && costPerResolved !== undefined ? `$${costPerResolved.toFixed(5)}` : "—"}
+          </span>
+          <span className="kpi-foot tabular">
+            {metrics?.resolved_calls ?? 0} / {metrics?.total_calls ?? 0} resolved · ${(metrics?.total_cost_usd ?? 0).toFixed(4)} total
+          </span>
         </div>
 
-        <div className="metric-box">
-          <div className="metric-label">Turn Latency (P95 / P50)</div>
-          <div
-            className="metric-value"
+        <div className="kpi-tile">
+          <span className="kpi-label">P95 Turn Latency</span>
+          <span
+            className="kpi-number"
             style={{
               color:
-                p95Display !== null && p95Display !== undefined && p95Display <= 2000
-                  ? "var(--green)"
-                  : "var(--amber)",
+                p95Display !== null && p95Display !== undefined && p95Display <= TARGET_TURN_MS
+                  ? "var(--mint-300)"
+                  : "var(--amber-400)",
             }}
           >
             {p95Display !== null && p95Display !== undefined ? `${Math.round(p95Display)} ms` : "—"}
-            <span style={{ fontSize: 13, color: "var(--muted)", fontWeight: 500, marginLeft: 8 }}>
-              (P50: {p50Display !== null && p50Display !== undefined ? `${Math.round(p50Display)} ms` : "—"})
-            </span>
-          </div>
-          <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>Target P95 under 2000 ms</div>
+          </span>
+          <span className="kpi-foot tabular">
+            P50: {p50Display !== null && p50Display !== undefined ? `${Math.round(p50Display)} ms` : "—"} · SLO &le; {TARGET_TURN_MS} ms
+          </span>
         </div>
 
-        <div className="metric-box">
-          <div className="metric-label">Zero False Confirmations Gate</div>
-          <div
-            className="metric-value"
-            style={{ color: (metrics?.false_confirmations ?? 0) === 0 ? "var(--green)" : "var(--red)" }}
+        <div className="kpi-tile">
+          <span className="kpi-label">False Confirmations</span>
+          <span
+            className="kpi-number"
+            style={{ color: (metrics?.false_confirmations ?? 0) === 0 ? "var(--mint-300)" : "var(--crimson-400)" }}
           >
             {metrics?.false_confirmations ?? 0}
-          </div>
-          <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-            All write claims gated on per-turn DB receipt
-          </div>
+          </span>
+          <span className="kpi-foot">
+            Per-turn <code>db_verified</code> gate enforced
+          </span>
         </div>
 
-        <div className="metric-box">
-          <div className="metric-label">Active Session Usage</div>
-          <div className="metric-value" style={{ fontSize: 15, lineHeight: 1.4 }}>
+        <div className="kpi-tile">
+          <span className="kpi-label">Active Session Usage</span>
+          <span className="kpi-number" style={{ fontSize: 17 }}>
+            {sessionDetail ? `$${sessionDetail.session.total_cost_usd.toFixed(5)}` : "Idle"}
+          </span>
+          <span className="kpi-foot tabular">
             {sessionDetail
-              ? `$${sessionDetail.session.total_cost_usd.toFixed(5)} · ${sessionDetail.session.tts_chars} TTS chars`
-              : "No active session"}
-          </div>
-          {sessionDetail && (
-            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-              STT: {sessionDetail.session.stt_seconds.toFixed(1)}s · LLM in/out:{" "}
-              {sessionDetail.session.llm_input_tokens}/{sessionDetail.session.llm_output_tokens} (cached:{" "}
-              {sessionDetail.session.llm_cached_tokens})
-            </div>
-          )}
+              ? `${sessionDetail.session.stt_seconds.toFixed(1)}s STT · ${sessionDetail.session.tts_chars} TTS chars · ${sessionDetail.session.llm_cached_tokens} cached`
+              : "Start or simulate a call to stream usage"}
+          </span>
         </div>
       </div>
 
-      <div className="event-item" style={{ padding: "12px" }} aria-label="Turn latency waterfall">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: "var(--muted)" }}>
-          <Clock size={14} color="#38bdf8" aria-hidden="true" /> Turn Latency Waterfall
-        </div>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
-          <span className="pill blue">STT: {formatMs(latestTiming?.stt_ms)}</span>
-          <span className="pill blue">EOU: {formatMs(latestTiming?.eou_ms)}</span>
-          <span className="pill blue">LLM TTFT: {formatMs(latestTiming?.llm_ttft_ms)}</span>
-          <span className="pill green">MCP/DB: {formatMs(latestTiming?.mcp_db_ms)}</span>
-          <span className="pill blue">TTS TTFB: {formatMs(latestTiming?.tts_ttfb_ms)}</span>
-          <span className="pill">Turn Total: {formatMs(latestClientAudio ?? latestTiming?.turn_ms)}</span>
-          {latestTiming?.prompt_cached_tokens !== undefined && latestTiming?.prompt_cached_tokens !== null && (
-            <span className="pill green">Cached tokens: {latestTiming.prompt_cached_tokens}</span>
+      {/* Balanced Two-Column Telemetry Layout: Waterfall Left + Runtime Stack Right */}
+      <div className="metrics-split-row">
+        <div
+          style={{
+            padding: 18,
+            borderRadius: 12,
+            border: "1px solid var(--line-hairline)",
+            background: "var(--surface-800)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+          }}
+          aria-label="Turn latency waterfall chart"
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 650, color: "var(--ink-primary)" }}>
+              <Clock size={15} color="#38bdf8" aria-hidden="true" /> Turn Latency Breakdown
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12 }}>
+              <span className="pill cyan">SLO ≤ {TARGET_TURN_MS} ms</span>
+              <span className="mono" style={{ color: "var(--ink-secondary)" }}>
+                Turn Total: <strong style={{ color: "var(--ink-primary)" }}>{formatMs(turnTotal)}</strong>
+              </span>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+            {stages.map((st) => {
+              const val = typeof st.value === "number" ? Math.max(0, st.value) : null;
+              const pct = val !== null ? Math.min(100, Math.max(3, (val / maxStageScale) * 100)) : 0;
+              return (
+                <div key={st.key} className="waterfall-row">
+                  <span className="waterfall-label">{st.label}</span>
+                  <div className="waterfall-track">
+                    {val !== null && (
+                      <div
+                        className="waterfall-fill"
+                        style={{
+                          width: `${pct}%`,
+                          height: "100%",
+                          borderRadius: 999,
+                          background: st.color,
+                        }}
+                      />
+                    )}
+                  </div>
+                  <span
+                    className="mono waterfall-val"
+                    style={{ color: val !== null ? "var(--ink-primary)" : "var(--ink-muted)" }}
+                  >
+                    {formatMs(val)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          {stages.every((st) => typeof st.value !== "number") && (
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 8,
+                border: "1px dashed var(--line-hairline)",
+                fontSize: 12,
+                color: "var(--ink-muted)",
+                lineHeight: 1.5,
+              }}
+            >
+              No per-stage voice breakdown logged yet in this session — live voice calls automatically stream STT, EOU, LLM TTFT, SQLite commit, and TTS stages.
+            </div>
           )}
+        </div>
+
+        <div
+          style={{
+            padding: 18,
+            borderRadius: 12,
+            border: "1px solid var(--line-hairline)",
+            background: "var(--surface-800)",
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "space-between",
+            gap: 14,
+          }}
+          aria-label="Runtime stack and verification guardrails"
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 650, color: "var(--ink-primary)" }}>
+              <ShieldCheck size={15} color="#2dd4bf" aria-hidden="true" /> Runtime &amp; Session Details
+            </div>
+            <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+              Config {overview?.active_config_version ?? "v1"}
+            </span>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 9, fontSize: 12.5 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 8, borderBottom: "1px solid var(--line-subtle)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>Speech Pipeline (STT/TTS)</span>
+              <span className="mono" style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
+                {overview?.providers.speech_provider ?? "deepgram"}
+              </span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 8, borderBottom: "1px solid var(--line-subtle)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>Reasoning Model</span>
+              <span className="mono" style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
+                {overview?.providers.llm_provider ?? "google"}
+              </span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 8, borderBottom: "1px solid var(--line-subtle)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>LiveKit Transport</span>
+              <span
+                className="mono"
+                style={{
+                  color: overview?.providers.livekit_configured ? "var(--mint-300)" : "var(--amber-400)",
+                  fontWeight: 600,
+                }}
+              >
+                {overview?.providers.livekit_configured ? "configured" : "dry-run only"}
+              </span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 8, borderBottom: "1px solid var(--line-subtle)" }}>
+              <span style={{ color: "var(--ink-muted)" }}>Session Token Footprint</span>
+              <span className="mono" style={{ color: "var(--ink-primary)" }}>
+                {sessionDetail
+                  ? `${sessionDetail.session.llm_input_tokens} in / ${sessionDetail.session.llm_output_tokens} out`
+                  : "0 in / 0 out"}
+              </span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ color: "var(--ink-muted)" }}>Cached Prompt Tokens</span>
+              <span className="mono" style={{ color: "var(--mint-300)" }}>
+                {latestTiming?.prompt_cached_tokens ?? sessionDetail?.session.llm_cached_tokens ?? 0}
+              </span>
+            </div>
+          </div>
+
+          <div
+            style={{
+              padding: "9px 12px",
+              borderRadius: 8,
+              background: "rgba(45, 212, 191, 0.06)",
+              border: "1px solid rgba(45, 212, 191, 0.2)",
+              fontSize: 12,
+              color: "var(--ink-secondary)",
+              lineHeight: 1.45,
+            }}
+          >
+            Proof-Before-Promise gate confirms every SQLite commit before billing or speaking appointment confirmations.
+          </div>
         </div>
       </div>
     </section>

@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from backend.db import immediate_tx, log_call_event, now_ist_iso, seed_demo_session, verify_pin
+from backend.db import hash_pin, immediate_tx, log_call_event, now_ist_iso, seed_demo_session, verify_pin
 from backend.nlu import (
     KB_SYNONYMS,
     STOPWORDS,
@@ -59,6 +59,8 @@ class ChaosState:
 class ClinicService:
     """Single source of truth for identity, knowledge, booking, and handoff workflows."""
 
+    _MD_DOCTOR_IDS = ("DOC-MEHTA", "DOC-SHARMA")
+
     def __init__(self, conn: sqlite3.Connection, chaos: ChaosState | None = None) -> None:
         self.conn = conn
         self.chaos = chaos or ChaosState()
@@ -101,6 +103,222 @@ class ClinicService:
     def _normalize_phone(phone: str) -> str:
         digits = re.sub(r"\D", "", phone or "")
         return digits[-10:] if len(digits) >= 10 else digits
+
+    def check_patient_by_phone(self, phone: str, session_token: str | None = None) -> dict[str, Any]:
+        """Lookup whether a phone number is registered without leaking private patient fields."""
+        norm_phone = self._normalize_phone(str(phone or ""))
+        if len(norm_phone) < 10:
+            return {
+                "exists": False,
+                "valid_phone": False,
+                "message": "Please ask for a valid 10-digit phone number first.",
+            }
+        row = self.conn.execute("SELECT 1 FROM patients WHERE phone = ?", (norm_phone,)).fetchone()
+        exists = row is not None
+        if session_token:
+            log_call_event(
+                self.conn,
+                session_token,
+                "phone_lookup",
+                {"exists": exists, "phone_tail": norm_phone[-4:]},
+            )
+        return {
+            "exists": exists,
+            "valid_phone": True,
+            "phone_last4": norm_phone[-4:],
+            "message": (
+                "Existing caller found. Ask for their 4-digit PIN and call verify_caller."
+                if exists
+                else "New patient number. Ask for their full name and a 4-digit PIN, then call register_patient."
+            ),
+        }
+
+    def register_patient(
+        self,
+        session_token: str,
+        name: str,
+        phone: str,
+        pin: str,
+        dob: str = "1990-01-01",
+    ) -> dict[str, Any]:
+        """Register a new patient with a PBKDF2-SHA256 hashed 4-digit PIN and verify this session."""
+        self._get_session(session_token)
+        clean_name = re.sub(r"\s+", " ", str(name or "").strip())
+        norm_phone = self._normalize_phone(str(phone or ""))
+        clean_pin = re.sub(r"\D", "", str(pin or ""))
+        clean_dob = str(dob or "1990-01-01").strip()[:16] or "1990-01-01"
+
+        if len(clean_name) < 2 or len(clean_name) > 80:
+            return {
+                "ok": False,
+                "registered": False,
+                "verified": False,
+                "error": "INVALID_NAME",
+                "message": "Please provide the patient's full name.",
+            }
+        if len(norm_phone) < 10:
+            return {
+                "ok": False,
+                "registered": False,
+                "verified": False,
+                "error": "INVALID_PHONE",
+                "message": "Please provide a valid 10-digit phone number.",
+            }
+        if len(clean_pin) != 4:
+            return {
+                "ok": False,
+                "registered": False,
+                "verified": False,
+                "error": "INVALID_PIN",
+                "message": "Please choose a 4-digit numeric PIN.",
+            }
+
+        hashed = hash_pin(clean_pin)
+        patient_id = f"PAT-{uuid.uuid4().hex[:6].upper()}"
+        try:
+            with immediate_tx(self.conn):
+                existing = self.conn.execute(
+                    "SELECT id FROM patients WHERE phone = ?",
+                    (norm_phone,),
+                ).fetchone()
+                if existing:
+                    return {
+                        "ok": False,
+                        "registered": False,
+                        "verified": False,
+                        "error": "PHONE_ALREADY_REGISTERED",
+                        "message": "This phone number is already registered. Ask for their 4-digit PIN and verify with verify_caller.",
+                    }
+                self.conn.execute(
+                    "INSERT INTO patients (id, name, phone, pin, dob) VALUES (?, ?, ?, ?, ?)",
+                    (patient_id, clean_name, norm_phone, hashed, clean_dob),
+                )
+                self.conn.execute(
+                    """
+                    UPDATE call_sessions
+                    SET verified_patient_id = ?, verified_at = ?
+                    WHERE session_token = ?
+                    """,
+                    (patient_id, now_ist_iso(), session_token),
+                )
+        except sqlite3.IntegrityError:
+            return {
+                "ok": False,
+                "registered": False,
+                "verified": False,
+                "error": "PHONE_ALREADY_REGISTERED",
+                "message": "This phone number is already registered. Ask for their 4-digit PIN and verify with verify_caller.",
+            }
+
+        log_call_event(
+            self.conn,
+            session_token,
+            "auth_verified",
+            {"patient_id": patient_id, "patient_name": clean_name, "new_patient": True},
+        )
+        return {
+            "ok": True,
+            "registered": True,
+            "verified": True,
+            "patient_id": patient_id,
+            "patient_name": clean_name,
+            "phone": norm_phone,
+            "message": f"New patient profile registered and verified for {clean_name}.",
+        }
+
+    def reset_patient_pin(
+        self,
+        *,
+        new_pin: str,
+        session_token: str | None = None,
+        phone: str | None = None,
+        patient_id: str | None = None,
+        current_pin: str | None = None,
+    ) -> dict[str, Any]:
+        """Securely update and PBKDF2-SHA256 re-hash a patient's 4-digit PIN for an active or credentialed patient."""
+        clean_new = re.sub(r"\D", "", str(new_pin or ""))
+        if len(clean_new) != 4:
+            return {
+                "ok": False,
+                "error": "INVALID_NEW_PIN",
+                "message": "New PIN must be exactly 4 digits.",
+            }
+
+        target_row: sqlite3.Row | None = None
+        verified_by_session = False
+
+        if session_token:
+            sess = self.conn.execute(
+                "SELECT verified_patient_id FROM call_sessions WHERE session_token = ?",
+                (session_token,),
+            ).fetchone()
+            sess_pid = sess["verified_patient_id"] if sess else None
+            if sess_pid:
+                if patient_id and patient_id != sess_pid:
+                    return {
+                        "ok": False,
+                        "error": "FORBIDDEN_OTHER_PATIENT",
+                        "message": "Session is verified for a different patient.",
+                    }
+                target_row = self.conn.execute(
+                    "SELECT id, name, phone, pin FROM patients WHERE id = ?",
+                    (sess_pid,),
+                ).fetchone()
+                verified_by_session = target_row is not None
+
+        if target_row is None:
+            norm_phone = self._normalize_phone(str(phone or ""))
+            clean_curr = re.sub(r"\D", "", str(current_pin or ""))
+            if not norm_phone and not patient_id:
+                return {
+                    "ok": False,
+                    "error": "AUTH_REQUIRED",
+                    "message": "Verify your call session or provide your registered phone number and current PIN.",
+                }
+            if norm_phone:
+                target_row = self.conn.execute(
+                    "SELECT id, name, phone, pin FROM patients WHERE phone = ?",
+                    (norm_phone,),
+                ).fetchone()
+            elif patient_id:
+                target_row = self.conn.execute(
+                    "SELECT id, name, phone, pin FROM patients WHERE id = ?",
+                    (patient_id,),
+                ).fetchone()
+
+            if not target_row:
+                return {
+                    "ok": False,
+                    "error": "PATIENT_NOT_FOUND",
+                    "message": "No registered patient matches that phone number.",
+                }
+            if not verified_by_session:
+                if len(clean_curr) != 4 or not verify_pin(target_row["pin"], clean_curr):
+                    return {
+                        "ok": False,
+                        "error": "INVALID_CREDENTIALS",
+                        "message": "Current 4-digit PIN is required and did not match.",
+                    }
+
+        new_hash = hash_pin(clean_new)
+        with immediate_tx(self.conn):
+            self.conn.execute(
+                "UPDATE patients SET pin = ? WHERE id = ?",
+                (new_hash, target_row["id"]),
+            )
+        if session_token:
+            log_call_event(
+                self.conn,
+                session_token,
+                "pin_reset",
+                {"patient_id": target_row["id"], "method": "settings_ui"},
+            )
+        return {
+            "ok": True,
+            "patient_id": target_row["id"],
+            "patient_name": target_row["name"],
+            "message": f"4-digit PIN updated securely for {target_row['name']}.",
+        }
 
     def verify_caller(self, session_token: str, phone: str, pin: str) -> dict[str, Any]:
         """Authenticate caller by phone + 4-digit PIN and bind identity server-side."""
@@ -315,6 +533,8 @@ class ClinicService:
         doctor_id: str | None = None,
         service_type: str | None = None,
         exclude_slot_id: str | None = None,
+        target_date: str | None = None,
+        target_time: str | None = None,
         limit: int = 3,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
@@ -322,7 +542,13 @@ class ClinicService:
         if exclude_slot_id:
             seen_ids.add(exclude_slot_id)
 
-        def _fetch(doc_filter: str | None, svc_filter: str | None, take: int) -> list[dict[str, Any]]:
+        def _fetch(
+            doc_filter: str | None,
+            svc_filter: str | None,
+            take: int,
+            date_eq: str | None = None,
+            time_suffix: str | None = None,
+        ) -> list[dict[str, Any]]:
             clauses = ["s.status = 'OPEN'"]
             params: list[Any] = []
             if doc_filter:
@@ -331,13 +557,19 @@ class ClinicService:
             if svc_filter:
                 clauses.append("LOWER(s.service_type) LIKE ?")
                 params.append(f"%{svc_filter.lower()}%")
+            if date_eq:
+                clauses.append("SUBSTR(s.start_iso, 1, 10) = ?")
+                params.append(date_eq)
+            if time_suffix:
+                clauses.append("s.id LIKE ?")
+                params.append(f"%-{time_suffix}")
             if seen_ids:
                 placeholders = ",".join("?" for _ in seen_ids)
                 clauses.append(f"s.id NOT IN ({placeholders})")
                 params.extend(sorted(seen_ids))
 
             sql = f"""
-                SELECT s.id AS slot_id, s.doctor_id, d.name AS doctor_name, d.fee_inr,
+                SELECT s.id AS slot_id, s.doctor_id, d.name AS doctor_name, d.specialty, d.fee_inr,
                        s.service_type, s.start_iso, s.date_label, s.time_label, s.display_label
                 FROM slots s
                 JOIN doctors d ON d.id = s.doctor_id
@@ -346,17 +578,31 @@ class ClinicService:
                 LIMIT ?
             """
             params.append(take)
-            return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
-
-        if doctor_id or service_type:
-            primary = _fetch(doctor_id, service_type, limit)
-            for item in primary:
-                results.append(item)
+            rows = [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+            for item in rows:
                 seen_ids.add(item["slot_id"])
+            results.extend(rows)
+            return rows
+
+        if doctor_id in self._MD_DOCTOR_IDS:
+            other_md = "DOC-SHARMA" if doctor_id == "DOC-MEHTA" else "DOC-MEHTA"
+            # 1) Next open slot with the requested MD doctor
+            _fetch(doctor_id, service_type, 1)
+            # 2) Matching date/time (or next open) slot with the peer MD doctor
+            if len(results) < limit and (target_date or target_time):
+                _fetch(other_md, None, 1, date_eq=target_date, time_suffix=target_time)
+            if len(results) < limit and not any(r["doctor_id"] == other_md for r in results):
+                _fetch(other_md, None, 1)
+            # 3) Fill remaining slots from requested MD doctor first, then peer MD
+            if len(results) < limit:
+                _fetch(doctor_id, service_type, limit - len(results))
+            if len(results) < limit:
+                _fetch(other_md, None, limit - len(results))
+        elif doctor_id or service_type:
+            _fetch(doctor_id, service_type, limit)
 
         if len(results) < limit:
-            fallback = _fetch(None, None, limit - len(results))
-            results.extend(fallback)
+            _fetch(None, None, limit - len(results))
 
         return results[:limit]
 
@@ -414,15 +660,38 @@ class ClinicService:
             filtered.append(item)
 
         if not filtered and (query or date_q):
-            alts = self._nearest_open_slots(doctor_id=resolved_doc_id, limit=max(3, limit))
-            return {
+            alts = self._nearest_open_slots(
+                doctor_id=resolved_doc_id,
+                target_date=target_date,
+                target_time=target_time,
+                limit=max(3, limit),
+            )
+            payload: dict[str, Any] = {
                 "exact_match": False,
+                "waitlist_eligible": False,
                 "slots": alts[:limit],
                 "alternatives": alts[:3],
                 "message": "No exact open slot for that request; returning nearest open alternatives instead.",
             }
+            if resolved_doc_id in self._MD_DOCTOR_IDS:
+                other_md = "DOC-SHARMA" if resolved_doc_id == "DOC-MEHTA" else "DOC-MEHTA"
+                payload["same_doctor_next"] = [a for a in alts if a["doctor_id"] == resolved_doc_id]
+                payload["other_md_slots"] = [a for a in alts if a["doctor_id"] == other_md]
+                payload["message"] = (
+                    "Requested MD time is unavailable; returning both this doctor's next available slot "
+                    "and open slots with our other General Physician (MD)."
+                )
+            elif resolved_doc_id == "DOC-NAIR":
+                payload["waitlist_eligible"] = True
+                payload["requested_doctor_id"] = resolved_doc_id
+                payload["requested_date"] = target_date or date_q
+                payload["message"] = (
+                    "No open specialist slots match that requested day; returning nearest alternatives "
+                    "and marking waitlist_eligible=true so you can offer a Priority Callback / Waitlist."
+                )
+            return payload
 
-        return {"exact_match": True, "slots": filtered[:limit]}
+        return {"exact_match": True, "waitlist_eligible": False, "slots": filtered[:limit]}
 
     def parse_caller_utterance(self, utterance: str) -> dict[str, Any]:
         """Parse multilingual caller query and resolve date/doctor/time against live DB slot dates."""
@@ -535,6 +804,8 @@ class ClinicService:
                     alts = self._nearest_open_slots(
                         doctor_id=slot["doctor_id"],
                         exclude_slot_id=clean_slot_id,
+                        target_date=str(slot["start_iso"])[:10] if slot["start_iso"] else None,
+                        target_time=clean_slot_id.rsplit("-", 1)[-1] if "-" in clean_slot_id else None,
                         limit=3,
                     )
                     log_call_event(
@@ -934,8 +1205,11 @@ class ClinicService:
         reason: str,
         intent: str,
         summary_points: list[str],
+        preferred_doctor: str = "",
+        caller_phone: str = "",
+        preferred_date: str = "",
     ) -> dict[str, Any]:
-        """Escalate call with structured context; falls back honestly to callback ticket if operator offline."""
+        """Escalate call or log a priority specialist waitlist/callback ticket cleanly in SQLite."""
         sess = self._get_session(session_token)
         patient_id = sess["verified_patient_id"]
         patient_verified = bool(patient_id)
@@ -946,6 +1220,9 @@ class ClinicService:
         if patient_id:
             row = self.conn.execute("SELECT name FROM patients WHERE id = ?", (patient_id,)).fetchone()
             patient_name = row["name"] if row else None
+
+        norm_phone = self._normalize_phone(caller_phone) if caller_phone else ""
+        is_waitlist = intent.strip().lower() in ("specialist_waitlist", "priority_callback", "waitlist")
 
         recent_events = self.conn.execute(
             """
@@ -958,7 +1235,7 @@ class ClinicService:
             (session_token,),
         ).fetchall()
 
-        summary_payload = {
+        summary_payload: dict[str, Any] = {
             "patient_verified": patient_verified,
             "patient_name": patient_name or "Unverified caller",
             "intent": intent,
@@ -969,10 +1246,16 @@ class ClinicService:
                 for r in recent_events
             ],
         }
+        if preferred_doctor:
+            summary_payload["preferred_doctor"] = preferred_doctor[:80]
+        if norm_phone:
+            summary_payload["caller_phone"] = norm_phone
+        if preferred_date:
+            summary_payload["preferred_date"] = preferred_date[:64]
 
         is_offline = self.chaos.operator_offline
-        status = "CALLBACK_TICKET" if is_offline else "PENDING"
-        session_status = "CALLBACK_PENDING" if is_offline else "HANDED_OFF"
+        status = "CALLBACK_TICKET" if (is_offline or is_waitlist) else "PENDING"
+        session_status = "CALLBACK_PENDING" if status == "CALLBACK_TICKET" else "HANDED_OFF"
 
         with immediate_tx(self.conn):
             self.conn.execute(
@@ -1002,20 +1285,27 @@ class ClinicService:
             "ticket_id": ticket_id,
             "status": status,
             "transferred": False,
+            "waitlist_logged": is_waitlist,
             "summary": summary_payload,
         }
         log_call_event(self.conn, session_token, "handoff", event_payload)
 
-        if is_offline:
+        if status == "CALLBACK_TICKET":
+            msg = (
+                f"Priority waitlist callback ticket {ticket_id} logged in clinic records."
+                if is_waitlist
+                else (
+                    f"Desk operator is currently unavailable. Created callback ticket {ticket_id}. "
+                    "Inform the caller honestly that a callback ticket was logged—do NOT claim live transfer."
+                )
+            )
             return {
                 "ok": True,
                 "transferred": False,
+                "waitlist_logged": is_waitlist,
                 "ticket_id": ticket_id,
                 "status": "CALLBACK_TICKET",
-                "message": (
-                    f"Desk operator is currently unavailable. Created callback ticket {ticket_id}. "
-                    "Inform the caller honestly that a callback ticket was logged—do NOT claim live transfer."
-                ),
+                "message": msg,
             }
 
         return {

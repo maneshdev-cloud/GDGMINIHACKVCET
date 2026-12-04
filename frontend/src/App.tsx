@@ -1,32 +1,47 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react";
-import { LiveKitRoom, RoomAudioRenderer, StartAudio } from "@livekit/components-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useGSAP } from "@gsap/react";
+import { gsap } from "gsap";
+import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
 import {
   AlertTriangle,
   ArrowLeft,
   BarChart3,
   Check,
   Copy,
+  FileText,
   Headphones,
   Lock,
   Menu,
   Phone,
-  ShieldCheck,
+  Settings,
   Sparkles,
+  Stethoscope,
   Unlock,
   Users,
+  WifiOff,
   X,
 } from "lucide-react";
-import { Caller, SYNTHETIC_CALLERS } from "./components/Caller.tsx";
-import { Ledger } from "./components/Ledger.tsx";
+import {
+  Caller,
+  SYNTHETIC_CALLERS,
+  type CallEndedSummaryData,
+  type TranscriptEntry,
+} from "./components/Caller.tsx";
+import { Ledger, buildActionResults, deriveCurrentStatus, type MobileCallPane } from "./components/Ledger.tsx";
+import { LegalModal, type LegalTab } from "./components/LegalModal.tsx";
 import { MetricsPanel } from "./components/MetricsPanel.tsx";
 import { Operator } from "./components/Operator.tsx";
-import { ShaderBackground } from "./components/ui/poba-shade.tsx";
+import { SettingsModal } from "./components/SettingsModal.tsx";
+import { WorkspaceSidebar, type WorkspaceNavGroup } from "./components/WorkspaceSidebar.tsx";
+import { VeriDeskCrest } from "./components/ui/BrandMark.tsx";
 import { Loader } from "./components/ui/loader.tsx";
 import {
-  LiquidGlassExpandableSidebar,
-  type GlassNavGroup,
-  type GlassNavItem,
-} from "./components/ui/liquid-glass-expandable-sidebar.tsx";
+  classifyLiveKitFailure,
+  preflightMicrophone,
+  unlockWebAudio,
+  VOICE_AUDIO_CAPTURE_OPTIONS,
+  type MediaIssue,
+} from "./lib/media.ts";
 
 export interface CallEventItem {
   id: number;
@@ -142,21 +157,64 @@ export interface OverviewResponse {
     llm_provider: string;
     livekit_configured: boolean;
   };
+  doctors?: Array<{
+    id: string;
+    name: string;
+    specialty: string;
+    default_service: string;
+    fee_inr: number;
+  }>;
   metrics: OverviewMetrics;
   chaos: ChaosState;
   appointments: AppointmentItem[];
   handoff_tickets: HandoffTicketItem[];
   proposals: ProposalItem[];
   active_config_version: string;
+  active_session_token?: string | null;
 }
 
 type SectionView = "call" | "metrics" | "patients" | "operator";
+
+interface NetworkNotice {
+  kind: "offline" | "rate_limit" | "livekit";
+  message: string;
+}
+
+const BASE_POLL_MS = 1000;
+const MAX_BACKOFF_MS = 20000;
+
+function deriveEventAgentState(events: CallEventItem[]): string {
+  if (!events.length) return "idle";
+  const maxTurnId = events.reduce((max, ev) => (ev.turn_id > max ? ev.turn_id : max), -1);
+  const turnEvents = events.filter((ev) => ev.turn_id === maxTurnId);
+  const stateChanges = turnEvents.filter((ev) => ev.event_type === "state_change");
+  const latestState = stateChanges.length ? String(stateChanges[stateChanges.length - 1].payload?.state ?? "") : "";
+
+  if (latestState === "LISTENING") return "listening";
+  if (latestState === "THINKING" || latestState === "LISTENING_DONE" || latestState === "UNKNOWN") return "thinking";
+  if (latestState === "SPEAKING" || latestState === "DB_VERIFIED" || latestState === "VERIFIED" || latestState === "PROPOSED") {
+    return "speaking";
+  }
+  if (latestState === "IDLE") return "idle";
+  return "thinking";
+}
 
 function getPresenceStatus(
   connected: boolean,
   events: CallEventItem[],
   pendingHandoffCount: number,
+  voiceState: string,
 ): { color: string; shape: "sphere" | "ripple"; speed: number; label: string; toneClass: string } {
+  if (connected && voiceState === "reconnecting") {
+    return {
+      color: "#f59e0b",
+      shape: "ripple",
+      speed: 1.4,
+      label: "Reconnecting",
+      toneClass: "amber",
+    };
+  }
+
   const maxTurnId = events.reduce((max, ev) => (ev.turn_id > max ? ev.turn_id : max), -1);
   const turnEvents = maxTurnId >= 0 ? events.filter((ev) => ev.turn_id === maxTurnId) : [];
 
@@ -208,32 +266,65 @@ function getPresenceStatus(
   };
 }
 
+const PATIENT_HINT_STORAGE_KEY = "veridesk.patient_hint";
+
+interface PatientDisplayHint {
+  patientId: string;
+  patientName?: string | null;
+  phone?: string | null;
+}
+
+function readStoredPatientHint(): PatientDisplayHint | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PATIENT_HINT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.patientId !== "string" || !parsed.patientId.startsWith("PAT-")) return null;
+    return {
+      patientId: parsed.patientId,
+      patientName: typeof parsed.patientName === "string" ? parsed.patientName : null,
+      phone: typeof parsed.phone === "string" ? parsed.phone : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function getLiveVerifiedPatient(
   sessionDetail: SessionDetail | null,
   events: CallEventItem[],
-): { id: string | null; name: string | null } {
+): { id: string | null; name: string | null; phone: string | null } {
   const fromSession = sessionDetail?.session.verified_patient_id ?? null;
   let id = fromSession;
   let name: string | null = null;
+  let phone: string | null = null;
 
   for (const ev of events) {
     if (ev.event_type === "auth_verified") {
       if (typeof ev.payload?.patient_id === "string") id = ev.payload.patient_id;
       if (typeof ev.payload?.patient_name === "string") name = ev.payload.patient_name;
-    } else if (ev.event_type === "tool_result" && ev.payload?.tool === "verify_caller") {
+    } else if (
+      ev.event_type === "tool_result" &&
+      (ev.payload?.tool === "verify_caller" || ev.payload?.tool === "register_patient")
+    ) {
       const out = (ev.payload?.output ?? {}) as Record<string, unknown>;
       if (out.verified === true) {
         if (typeof out.patient_id === "string") id = out.patient_id;
         if (typeof out.patient_name === "string") name = out.patient_name;
+        if (typeof out.phone === "string") phone = out.phone;
       }
     }
   }
 
-  if (id && !name) {
+  if (id) {
     const matched = SYNTHETIC_CALLERS.find((p) => p.id === id);
-    if (matched) name = matched.name;
+    if (matched) {
+      if (!name) name = matched.name;
+      if (!phone) phone = matched.phone;
+    }
   }
-  return { id, name };
+  return { id, name, phone };
 }
 
 export default function App() {
@@ -243,9 +334,13 @@ export default function App() {
   const [livekitConn, setLivekitConn] = useState<{ url: string; token: string; roomName: string } | null>(null);
   const [operatorConn, setOperatorConn] = useState<{ url: string; token: string; roomName: string } | null>(null);
   const [clientLatencies, setClientLatencies] = useState<number[]>([]);
+  const [startingCall, setStartingCall] = useState(false);
   const [callError, setCallError] = useState<string | null>(null);
+  const [mediaIssue, setMediaIssue] = useState<MediaIssue | null>(null);
+  const [preservedTranscripts, setPreservedTranscripts] = useState<TranscriptEntry[]>([]);
   const [liveEvents, setLiveEvents] = useState<CallEventItem[]>([]);
   const [agentVoiceState, setAgentVoiceState] = useState<string>("idle");
+  const [networkNotice, setNetworkNotice] = useState<NetworkNotice | null>(null);
 
   const [activeNavId, setActiveNavId] = useState<string>("call");
   const [sectionView, setSectionView] = useState<SectionView>("call");
@@ -253,41 +348,115 @@ export default function App() {
   const [operatorUnlocked, setOperatorUnlocked] = useState(false);
   const [copiedPatientId, setCopiedPatientId] = useState<string | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [mobileCallTab, setMobileCallTab] = useState<MobileCallPane>("conversation");
+  const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [patientHint, setPatientHint] = useState<PatientDisplayHint | null>(readStoredPatientHint);
+  const [callEndedSummary, setCallEndedSummary] = useState<CallEndedSummaryData | null>(null);
+
+  const secondaryRef = useRef<HTMLDivElement>(null);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const userEndedCallRef = useRef<boolean>(false);
+  const preserveOnNextStartRef = useRef<boolean>(false);
+  const latestTranscriptsRef = useRef<TranscriptEntry[]>([]);
+  const latestEventsRef = useRef<CallEventItem[]>([]);
+  const latestAppointmentsRef = useRef<AppointmentItem[]>([]);
+  const latestVerifiedNameRef = useRef<string | null>(null);
+  const hasConnectedOnceRef = useRef<boolean>(false);
+  const consecutiveFailuresRef = useRef<number>(0);
 
-  const fetchOverview = useCallback(async () => {
+  const syncBackend = useCallback(async (): Promise<number> => {
     try {
-      const res = await fetch("/api/overview");
-      if (res.ok) {
-        const data: OverviewResponse = await res.json();
-        setOverview(data);
+      const ovRes = await fetch("/api/overview");
+      if (ovRes.status === 429) {
+        const retrySec = Math.max(2, Number(ovRes.headers.get("Retry-After")) || 10);
+        consecutiveFailuresRef.current += 1;
+        setNetworkNotice({
+          kind: "rate_limit",
+          message: `Sync paused briefly due to high request volume — resuming in ${retrySec}s.`,
+        });
+        return retrySec * 1000;
       }
-    } catch {
-      // Backend may be starting up
-    }
-  }, []);
+      if (!ovRes.ok) {
+        throw new Error(`HTTP ${ovRes.status}`);
+      }
+      const data: OverviewResponse = await ovRes.json();
+      setOverview(data);
 
-  const fetchSession = useCallback(async () => {
-    if (!sessionToken) return;
-    try {
-      const res = await fetch(`/api/session/${sessionToken}`);
-      if (res.ok) {
-        const data: SessionDetail = await res.json();
-        setSessionDetail(data);
+      const targetToken = livekitConn ? sessionToken : (data.active_session_token ?? sessionToken);
+      if (targetToken) {
+        if (!livekitConn && targetToken !== sessionToken) {
+          setSessionToken(targetToken);
+        }
+        const sRes = await fetch(`/api/session/${targetToken}`);
+        if (sRes.status === 429) {
+          const retrySec = Math.max(2, Number(sRes.headers.get("Retry-After")) || 10);
+          setNetworkNotice({
+            kind: "rate_limit",
+            message: `Session sync paused briefly — resuming in ${retrySec}s.`,
+          });
+          return retrySec * 1000;
+        }
+        if (sRes.ok) {
+          const sData: SessionDetail = await sRes.json();
+          setSessionDetail(sData);
+        }
       }
+
+      consecutiveFailuresRef.current = 0;
+      hasConnectedOnceRef.current = true;
+      setNetworkNotice((prev) => (prev?.kind === "livekit" ? prev : null));
+      return BASE_POLL_MS;
     } catch {
-      // ignore transient errors
+      const fails = consecutiveFailuresRef.current + 1;
+      consecutiveFailuresRef.current = fails;
+      const delay = Math.min(MAX_BACKOFF_MS, BASE_POLL_MS * Math.pow(2, Math.min(fails - 1, 3)));
+      if (fails >= 2) {
+        setNetworkNotice({
+          kind: "offline",
+          message: hasConnectedOnceRef.current
+            ? `Lost connection to clinic backend — retrying automatically (${Math.round(delay / 1000)}s)…`
+            : `Clinic backend API (:8000) is not running — retrying (${Math.round(delay / 1000)}s). Start FastAPI backend to sync bookings & calls.`,
+        });
+      }
+      return delay;
     }
-  }, [sessionToken]);
+  }, [sessionToken, livekitConn]);
 
   useEffect(() => {
-    fetchOverview();
-    const timer = setInterval(() => {
-      fetchOverview();
-      fetchSession();
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [fetchOverview, fetchSession]);
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const tick = async () => {
+      const nextDelay = await syncBackend();
+      if (!cancelled) {
+        timerId = window.setTimeout(() => {
+          void tick();
+        }, nextDelay);
+      }
+    };
+
+    void tick();
+    const onOnline = () => {
+      consecutiveFailuresRef.current = 0;
+      setNetworkNotice((prev) => (prev?.kind === "offline" ? null : prev));
+      void syncBackend();
+    };
+    const onOffline = () => {
+      setNetworkNotice({
+        kind: "offline",
+        message: "Offline — waiting for Wi-Fi or cellular data. Your transcript and appointments are preserved.",
+      });
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [syncBackend]);
 
   useEffect(() => {
     if (!mobileDrawerOpen) return;
@@ -310,14 +479,62 @@ export default function App() {
     };
   }, [mobileDrawerOpen]);
 
+  useGSAP(
+    () => {
+      if (sectionView === "call" || !secondaryRef.current) return;
+      const mm = gsap.matchMedia();
+      mm.add("(prefers-reduced-motion: no-preference)", () => {
+        gsap.fromTo(
+          secondaryRef.current,
+          { opacity: 0, y: 6 },
+          { opacity: 1, y: 0, duration: 0.2, ease: "power2.out" },
+        );
+      });
+      return () => mm.revert();
+    },
+    { dependencies: [sectionView] },
+  );
+
+  const handleSnapshotTranscripts = useCallback((entries: TranscriptEntry[]) => {
+    latestTranscriptsRef.current = entries;
+  }, []);
+
   const startCall = async () => {
+    if (startingCall) return;
+    unlockWebAudio();
+    userEndedCallRef.current = false;
+    setCallEndedSummary(null);
+    setStartingCall(true);
     setCallError(null);
-    setLiveEvents([]);
-    setSessionDetail(null);
-    setClientLatencies([]);
-    setAgentVoiceState("connecting");
+    setNetworkNotice(null);
+
     try {
+      const micProblem = await preflightMicrophone();
+      if (micProblem) {
+        setMediaIssue(micProblem);
+        setAgentVoiceState("idle");
+        return;
+      }
+      setMediaIssue(null);
+
+      const keepTranscript = preserveOnNextStartRef.current;
+      preserveOnNextStartRef.current = false;
+      if (!keepTranscript) {
+        setPreservedTranscripts([]);
+        latestTranscriptsRef.current = [];
+        setLiveEvents([]);
+        setSessionDetail(null);
+        setClientLatencies([]);
+      }
+      setAgentVoiceState("connecting");
+
       const res = await fetch("/api/call/start", { method: "POST" });
+      if (res.status === 429) {
+        const retrySec = Number(res.headers.get("Retry-After")) || 10;
+        setCallError(`Too many call starts right now. Please wait ${retrySec}s and try again.`);
+        setAgentVoiceState("idle");
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setCallError(data.detail || "Could not start the voice call.");
@@ -331,16 +548,44 @@ export default function App() {
         setCallError(data.warning || "Voice service credentials are not configured in .env yet.");
         setAgentVoiceState("idle");
       }
-      fetchOverview();
+      void syncBackend();
     } catch (err) {
       setCallError(err instanceof Error ? err.message : "Could not reach clinic backend.");
       setAgentVoiceState("idle");
+    } finally {
+      setStartingCall(false);
     }
   };
 
+  const capturePostCallSummary = useCallback(() => {
+    const evs = latestEventsRef.current;
+    const hasActionOrBooking = evs.some((ev) => {
+      if (ev.event_type === "db_verified" || ev.event_type === "reconciled") return true;
+      if (ev.event_type === "tool_result") {
+        const out = (ev.payload?.output ?? {}) as Record<string, unknown>;
+        return out.db_verified === true || Boolean(out.ticket_id);
+      }
+      return false;
+    });
+    if (hasActionOrBooking) {
+      setCallEndedSummary({
+        events: [...evs],
+        appointments: [...latestAppointmentsRef.current],
+        patientName: latestVerifiedNameRef.current,
+      });
+    }
+  }, []);
+
   const endCall = () => {
+    userEndedCallRef.current = true;
+    preserveOnNextStartRef.current = false;
+    capturePostCallSummary();
+    setPreservedTranscripts([]);
+    latestTranscriptsRef.current = [];
+    setMediaIssue(null);
     setLivekitConn(null);
     setAgentVoiceState("idle");
+    setNetworkNotice((prev) => (prev?.kind === "livekit" ? null : prev));
   };
 
   const handleDataEvent = useCallback(
@@ -364,12 +609,11 @@ export default function App() {
         (ev.event_type === "tool_result" &&
           (out.db_verified === true || out.verified === true || ev.payload?.tool === "create_handoff_ticket"));
 
-      if (shouldSyncDb) {
-        void fetchOverview();
-        void fetchSession();
+      if (shouldSyncDb && consecutiveFailuresRef.current === 0) {
+        void syncBackend();
       }
     },
-    [fetchOverview, fetchSession],
+    [syncBackend],
   );
 
   const copyPatientInfo = async (patientId: string, phone: string, pin: string) => {
@@ -383,6 +627,11 @@ export default function App() {
   };
 
   const navigateById = (id: string) => {
+    if (id === "settings") {
+      setSettingsOpen(true);
+      setMobileDrawerOpen(false);
+      return;
+    }
     setActiveNavId(id);
     if (id === "call") {
       setSectionView("call");
@@ -410,66 +659,104 @@ export default function App() {
     setMobileDrawerOpen(false);
   };
 
-  const handleSidebarNavigate = (item: GlassNavItem, event: MouseEvent<HTMLAnchorElement>) => {
-    event.preventDefault();
-    navigateById(item.id);
-  };
-
   const mergedEvents = sessionDetail?.events?.length ? sessionDetail.events : liveEvents;
+  const simulationActive = !livekitConn && mergedEvents.length > 0;
+  const effectiveConnected = Boolean(livekitConn) || simulationActive;
+  const effectiveVoiceState = livekitConn ? agentVoiceState : deriveEventAgentState(mergedEvents);
   const pendingHandoffs = (overview?.handoff_tickets ?? []).filter((t) => t.status === "PENDING");
-  const presence = getPresenceStatus(Boolean(livekitConn), mergedEvents, pendingHandoffs.length);
-  const verifiedPatient = getLiveVerifiedPatient(sessionDetail, mergedEvents);
+  const presence = getPresenceStatus(effectiveConnected, mergedEvents, pendingHandoffs.length, effectiveVoiceState);
+  const liveVerified = getLiveVerifiedPatient(sessionDetail, mergedEvents);
+  const activeVerifiedId = liveVerified.id ?? patientHint?.patientId ?? null;
+  const activeVerifiedName = liveVerified.name ?? (liveVerified.id ? null : patientHint?.patientName ?? null);
 
-  const sidebarGroups: GlassNavGroup[] = [
+  latestEventsRef.current = mergedEvents;
+  latestAppointmentsRef.current = overview?.appointments ?? [];
+  latestVerifiedNameRef.current = activeVerifiedName;
+
+  // Persist strictly non-sensitive display/session hints (patient_id, name, phone) so Your Appointments stays synced; never store PINs.
+  useEffect(() => {
+    if (!liveVerified.id) return;
+    const nextHint: PatientDisplayHint = {
+      patientId: liveVerified.id,
+      patientName: liveVerified.name,
+      phone: liveVerified.phone ?? patientHint?.phone ?? null,
+    };
+    setPatientHint((prev) =>
+      prev?.patientId === nextHint.patientId &&
+      prev?.patientName === nextHint.patientName &&
+      prev?.phone === nextHint.phone
+        ? prev
+        : nextHint,
+    );
+    try {
+      window.localStorage?.setItem(PATIENT_HINT_STORAGE_KEY, JSON.stringify(nextHint));
+    } catch {
+      // Storage unavailable
+    }
+  }, [liveVerified.id, liveVerified.name, liveVerified.phone, patientHint?.phone]);
+
+  const ledgerStatus = deriveCurrentStatus(
+    effectiveConnected,
+    effectiveVoiceState,
+    mergedEvents,
+    pendingHandoffs.length,
+  );
+  const ledgerActions = buildActionResults(mergedEvents);
+  const visibleAppointmentCount = activeVerifiedId
+    ? (overview?.appointments ?? []).filter((a) => a.patient_id === activeVerifiedId).length
+    : (overview?.appointments ?? []).length;
+
+  const sidebarGroups: WorkspaceNavGroup[] = [
     {
       label: "Patient",
       items: [
         {
           id: "call",
-          label: "Call",
-          href: "#call",
-          icon: <Phone />,
+          label: "Voice Desk",
+          icon: <Phone size={15} />,
           badge: livekitConn ? "Live" : undefined,
+          badgeTone: "live",
         },
         {
           id: "patients",
           label: "Demo Patients",
-          href: "#patients",
-          icon: <Users />,
+          icon: <Users size={15} />,
           children: SYNTHETIC_CALLERS.map((c) => ({
             id: `pat-${c.id}`,
             label: `${c.id} · PIN ${c.pin}`,
-            href: `#pat-${c.id}`,
-            icon: <Users />,
+            icon: <Users size={13} />,
           })),
         },
       ],
     },
     {
-      label: "Admin & Evals",
+      label: "Console",
       items: [
         {
           id: "metrics",
           label: "Metrics & Cost",
-          href: "#metrics",
-          icon: <BarChart3 />,
+          icon: <BarChart3 size={15} />,
         },
         {
           id: "operator",
           label: "Operator & Chaos",
-          href: "#operator",
-          icon: operatorUnlocked ? <Unlock /> : <Lock />,
-          badge: pendingHandoffs.length > 0 ? `${pendingHandoffs.length} pending` : undefined,
+          icon: operatorUnlocked ? <Unlock size={15} /> : <Lock size={15} />,
+          badge: pendingHandoffs.length > 0 ? String(pendingHandoffs.length) : undefined,
+          badgeTone: "amber",
           children: [
-            { id: "op-faults", label: "Fault Injection", href: "#op-faults", icon: <AlertTriangle /> },
+            { id: "op-faults", label: "Fault Injection", icon: <AlertTriangle size={13} /> },
             {
               id: "op-handoff",
               label: pendingHandoffs.length > 0 ? `Handoff Queue (${pendingHandoffs.length})` : "Handoff Queue",
-              href: "#op-handoff",
-              icon: <Headphones />,
+              icon: <Headphones size={13} />,
             },
-            { id: "op-improve", label: "Self-Improvement", href: "#op-improve", icon: <Sparkles /> },
+            { id: "op-improve", label: "Self-Improvement", icon: <Sparkles size={13} /> },
           ],
+        },
+        {
+          id: "settings",
+          label: "Settings",
+          icon: <Settings size={15} />,
         },
       ],
     },
@@ -478,44 +765,41 @@ export default function App() {
   const callerPanel = (
     <Caller
       connected={Boolean(livekitConn)}
+      startingCall={startingCall}
       roomName={livekitConn?.roomName ?? null}
-      verifiedPatientId={verifiedPatient.id}
-      verifiedPatientName={verifiedPatient.name}
+      verifiedPatientId={activeVerifiedId}
+      verifiedPatientName={activeVerifiedName}
       callError={callError}
-      onStartCall={startCall}
+      mediaIssue={mediaIssue}
+      preservedTranscripts={preservedTranscripts}
+      callEndedSummary={callEndedSummary}
+      onDismissCallSummary={() => setCallEndedSummary(null)}
+      onStartCall={() => void startCall()}
+      onRetryMic={() => void startCall()}
+      onMediaIssue={setMediaIssue}
+      onSnapshotTranscripts={handleSnapshotTranscripts}
       onEndCall={endCall}
       onLatencySample={(ms) => setClientLatencies((prev) => [...prev, ms])}
       onDataEvent={handleDataEvent}
       onAgentStateChange={setAgentVoiceState}
       polledEvents={mergedEvents}
+      mobileHidden={mobileCallTab !== "conversation"}
+      mobileStatusSummary={{ label: ledgerStatus.title, toneClass: ledgerStatus.toneClass }}
+      onOpenMobileProof={() => setMobileCallTab("proof")}
     />
   );
 
-  return (
-    <div style={{ position: "relative", minHeight: "100dvh", overflowX: "hidden" }}>
-      {/* Low-GPU Ambient Shader Backdrop (opacity 0.25) + Dark Translucent Overlay */}
-      <div
-        style={{
-          position: "fixed",
-          inset: 0,
-          zIndex: 0,
-          pointerEvents: "none",
-          background: "#060912",
-        }}
-        aria-hidden="true"
-      >
-        <div style={{ position: "absolute", inset: 0, opacity: 0.25 }}>
-          <ShaderBackground />
-        </div>
-        <div
-          style={{
-            position: "absolute",
-            inset: 0,
-            background: "rgba(9, 13, 22, 0.72)",
-          }}
-        />
-      </div>
+  const viewTitle =
+    sectionView === "call"
+      ? "Voice Reception"
+      : sectionView === "metrics"
+        ? "Metrics & Unit Economics"
+        : sectionView === "patients"
+          ? "Synthetic Test Callers"
+          : "Operator & Chaos Controls";
 
+  return (
+    <div className="studio-shell">
       {/* Mobile Slide-Over Navigation Drawer (< 768px) */}
       {mobileDrawerOpen && (
         <div className="mobile-drawer-layer" role="presentation">
@@ -533,16 +817,12 @@ export default function App() {
           >
             <div className="mobile-drawer-header">
               <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                <Loader
-                  size="sm"
-                  shape={presence.shape}
-                  color={presence.color}
-                  speed={presence.speed}
-                  aria-label={`Presence: ${presence.label}`}
-                />
+                <span className="rail-crest-box">
+                  <VeriDeskCrest size={20} />
+                </span>
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 700, fontSize: 15, color: "var(--text)" }}>VeriDesk</div>
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>{presence.label}</div>
+                  <div style={{ fontWeight: 700, fontSize: 15, color: "var(--ink-primary)" }}>VeriDesk</div>
+                  <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>{presence.label}</div>
                 </div>
               </div>
               <button
@@ -555,7 +835,7 @@ export default function App() {
               </button>
             </div>
 
-            <div className="mobile-drawer-body">
+            <div className="mobile-drawer-body" style={{ flex: 1 }}>
               <div className="mobile-drawer-group-label">Patient</div>
               <button
                 type="button"
@@ -563,7 +843,7 @@ export default function App() {
                 onClick={() => navigateById("call")}
               >
                 <Phone size={16} aria-hidden="true" />
-                <span>Call</span>
+                <span>Voice Desk</span>
                 {livekitConn && <span className="pill green" style={{ marginLeft: "auto" }}>Live</span>}
               </button>
               <button
@@ -575,14 +855,14 @@ export default function App() {
                 <span>Demo Patients</span>
               </button>
 
-              <div className="mobile-drawer-group-label" style={{ marginTop: 12 }}>Admin & Evals</div>
+              <div className="mobile-drawer-group-label" style={{ marginTop: 12 }}>Console</div>
               <button
                 type="button"
                 className={`mobile-nav-item ${sectionView === "metrics" ? "active" : ""}`}
                 onClick={() => navigateById("metrics")}
               >
                 <BarChart3 size={16} aria-hidden="true" />
-                <span>Metrics & Cost</span>
+                <span>Metrics &amp; Cost</span>
               </button>
               <button
                 type="button"
@@ -590,7 +870,7 @@ export default function App() {
                 onClick={() => navigateById("operator")}
               >
                 {operatorUnlocked ? <Unlock size={16} aria-hidden="true" /> : <Lock size={16} aria-hidden="true" />}
-                <span>Operator & Chaos</span>
+                <span>Operator &amp; Chaos</span>
                 {pendingHandoffs.length > 0 && (
                   <span className="pill amber" style={{ marginLeft: "auto" }}>{pendingHandoffs.length}</span>
                 )}
@@ -619,145 +899,248 @@ export default function App() {
                   <Sparkles size={14} aria-hidden="true" /> Self-Improvement
                 </button>
               </div>
+
+              <button
+                type="button"
+                className="mobile-nav-item"
+                style={{ marginTop: 6 }}
+                onClick={() => navigateById("settings")}
+              >
+                <Settings size={16} aria-hidden="true" />
+                <span>Settings · Reset PIN</span>
+              </button>
+
+              <div
+                style={{
+                  marginTop: "auto",
+                  paddingTop: 12,
+                  borderTop: "1px solid var(--line-hairline)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                <button
+                  type="button"
+                  className="mobile-nav-item"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    setLegalTab("terms");
+                  }}
+                >
+                  <FileText size={16} aria-hidden="true" />
+                  <span>Terms &amp; Conditions</span>
+                </button>
+                <button
+                  type="button"
+                  className="mobile-nav-item"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    setLegalTab("privacy");
+                  }}
+                >
+                  <Lock size={16} aria-hidden="true" />
+                  <span>Privacy Policy</span>
+                </button>
+              </div>
             </div>
           </nav>
         </div>
       )}
 
-      <div className="app-shell">
-        <header className="topbar">
-          <div className="brand" style={{ minWidth: 0, flex: "1 1 auto" }}>
-            <button
-              ref={menuBtnRef}
-              type="button"
-              className="btn subtle mobile-menu-btn mobile-icon-btn"
-              onClick={() => setMobileDrawerOpen(true)}
-              aria-label="Open navigation menu"
-              aria-expanded={mobileDrawerOpen}
-              aria-controls="mobile-nav-drawer"
-            >
-              <Menu size={18} aria-hidden="true" />
-            </button>
-            <div className="brand-mark" aria-hidden="true">
-              <ShieldCheck size={18} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <h1
-                style={{
-                  fontWeight: 750,
-                  fontSize: 16,
-                  margin: 0,
-                  color: "var(--text)",
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
+      <div className="studio-workspace">
+        <WorkspaceSidebar
+          groups={sidebarGroups}
+          activeId={activeNavId}
+          statusLabel={presence.label}
+          statusToneClass={presence.toneClass}
+          onNavigate={navigateById}
+          onOpenLegal={setLegalTab}
+        />
+
+        <div className="studio-main">
+          <header className="studio-topbar">
+            <div className="topbar-left">
+              <button
+                ref={menuBtnRef}
+                type="button"
+                className="btn subtle mobile-menu-btn mobile-icon-btn"
+                onClick={() => setMobileDrawerOpen(true)}
+                aria-label="Open navigation menu"
+                aria-expanded={mobileDrawerOpen}
+                aria-controls="mobile-nav-drawer"
               >
-                VeriDesk · Apex Care
-              </h1>
-              <div className="brand-subtitle" style={{ fontSize: 12, color: "var(--muted)" }}>
-                Verified Voice Appointment Assistant
+                <Menu size={18} aria-hidden="true" />
+              </button>
+
+              <div className="topbar-brand-mobile">
+                <span className="rail-crest-box" style={{ width: 32, height: 32 }}>
+                  <VeriDeskCrest size={18} />
+                </span>
+                <span
+                  style={{
+                    fontWeight: 700,
+                    fontSize: 15,
+                    letterSpacing: "-0.02em",
+                    color: "var(--ink-primary)",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  VeriDesk
+                </span>
+              </div>
+
+              <div className="topbar-context">
+                <h1 className="topbar-title">{viewTitle}</h1>
+                <span className="topbar-divider" aria-hidden="true" />
+                <span className="topbar-meta">Proof-Before-Promise Verification Gate</span>
               </div>
             </div>
-          </div>
 
-          <span className={`pill ${presence.toneClass}`} style={{ flexShrink: 0 }} aria-live="polite">
-            <Loader
-              size="sm"
-              shape={presence.shape}
-              color={presence.color}
-              speed={presence.speed}
-              width={14}
-              height={14}
-            />
-            {presence.label}
-          </span>
-        </header>
-
-        <main className="workspace-main">
-          <aside className="sidebar-col" aria-label="Navigation sidebar">
-            <LiquidGlassExpandableSidebar
-              groups={sidebarGroups}
-              activeId={activeNavId}
-              brand="VeriDesk"
-              brandDetail={presence.label}
-              brandIcon={
+            <div className="topbar-right">
+              <span className="clinic-chip">
+                <Stethoscope size={13} color="#2dd4bf" aria-hidden="true" />
+                Apex Care · Vasai West
+              </span>
+              <span className={`presence-readout ${presence.toneClass}`} aria-live="polite">
                 <Loader
                   size="sm"
                   shape={presence.shape}
                   color={presence.color}
                   speed={presence.speed}
-                  aria-label={`Presence: ${presence.label}`}
+                  width={14}
+                  height={14}
                 />
-              }
-              theme="dark"
-              accent="#2dd4bf"
-              defaultExpanded={true}
-              defaultClosedIds={["patients", "operator"]}
-              accordion={true}
-              glass={{ tint: "#0f172a", opacity: 0.88, blur: 0, saturation: 1.0, edge: 0.85, distortion: 0 }}
-              style={{ "--gn-sidebar-inset": "106px" } as CSSProperties}
-              onNavigate={handleSidebarNavigate}
-            />
-          </aside>
+                {presence.label}
+              </span>
+            </div>
+          </header>
 
-          <div className="center-stage">
-            {/* Persistent 2-column Call View (stays mounted via CSS when switching tabs so live WebRTC call never drops) */}
-            <div
-              className="call-grid"
-              style={{ display: sectionView === "call" ? undefined : "none" }}
-            >
-              <div className="call-col-left">
-                {livekitConn ? (
-                  <LiveKitRoom
-                    serverUrl={livekitConn.url}
-                    token={livekitConn.token}
-                    connect={true}
-                    audio={true}
-                    video={false}
-                    onDisconnected={() => {
-                      setLivekitConn(null);
-                      setAgentVoiceState("idle");
-                    }}
-                    style={{ display: "contents" }}
-                  >
-                    <RoomAudioRenderer />
-                    <StartAudio label="Enable Speaker Audio" />
-                    {callerPanel}
-                  </LiveKitRoom>
-                ) : (
-                  callerPanel
-                )}
-              </div>
+          {networkNotice && (
+            <div className="network-banner" role="status" aria-live="polite">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <WifiOff size={15} aria-hidden="true" />
+                {networkNotice.message}
+              </span>
+              <button
+                type="button"
+                className="btn subtle"
+                style={{ minHeight: 34, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
+                onClick={() => setNetworkNotice(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
-              <div className="call-col-right">
-                <Ledger
-                  connected={Boolean(livekitConn)}
-                  agentVoiceState={agentVoiceState}
-                  verifiedPatientId={verifiedPatient.id}
-                  verifiedPatientName={verifiedPatient.name}
-                  pendingHandoffCount={pendingHandoffs.length}
-                  events={mergedEvents}
-                  appointments={overview?.appointments ?? []}
-                />
+          <main className="studio-content">
+            {sectionView === "call" && (
+              <div className="mobile-desk-tabs" role="tablist" aria-label="Voice desk panels">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileCallTab === "conversation"}
+                  className={`mobile-desk-tab ${mobileCallTab === "conversation" ? "active" : ""}`}
+                  onClick={() => setMobileCallTab("conversation")}
+                >
+                  <span>Conversation</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileCallTab === "proof"}
+                  className={`mobile-desk-tab ${mobileCallTab === "proof" ? "active" : ""}`}
+                  onClick={() => setMobileCallTab("proof")}
+                >
+                  <span>Action History</span>
+                  <span className="mobile-tab-count">{ledgerActions.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileCallTab === "appointments"}
+                  className={`mobile-desk-tab ${mobileCallTab === "appointments" ? "active" : ""}`}
+                  onClick={() => setMobileCallTab("appointments")}
+                >
+                  <span>Bookings</span>
+                  <span className="mobile-tab-count">{visibleAppointmentCount}</span>
+                </button>
               </div>
+            )}
+
+            {/* Persistent Split Call View (kept mounted via CSS so active WebRTC audio never drops) */}
+            <div className="call-grid-layout" style={{ display: sectionView === "call" ? undefined : "none" }}>
+              {livekitConn ? (
+                <LiveKitRoom
+                  serverUrl={livekitConn.url}
+                  token={livekitConn.token}
+                  connect={true}
+                  audio={VOICE_AUDIO_CAPTURE_OPTIONS}
+                  options={{
+                    audioCaptureDefaults: VOICE_AUDIO_CAPTURE_OPTIONS,
+                    disconnectOnPageLeave: true,
+                  }}
+                  video={false}
+                  onMediaDeviceFailure={(failure) => {
+                    setMediaIssue(classifyLiveKitFailure(failure));
+                  }}
+                  onError={() => {
+                    setNetworkNotice({
+                      kind: "livekit",
+                      message: "Voice audio connection experienced an error — tap Reconnect Call to continue.",
+                    });
+                  }}
+                  onDisconnected={() => {
+                    setLivekitConn(null);
+                    setAgentVoiceState("idle");
+                    capturePostCallSummary();
+                    if (!userEndedCallRef.current) {
+                      if (latestTranscriptsRef.current.length > 0) {
+                        setPreservedTranscripts(latestTranscriptsRef.current);
+                        preserveOnNextStartRef.current = true;
+                      }
+                      setNetworkNotice({
+                        kind: "livekit",
+                        message: "Voice connection dropped unexpectedly — tap Reconnect Call to continue without losing your transcript.",
+                      });
+                    }
+                    userEndedCallRef.current = false;
+                  }}
+                  style={{ display: "contents" }}
+                >
+                  <RoomAudioRenderer />
+                  {callerPanel}
+                </LiveKitRoom>
+              ) : (
+                callerPanel
+              )}
+
+              <Ledger
+                connected={effectiveConnected}
+                agentVoiceState={effectiveVoiceState}
+                verifiedPatientId={activeVerifiedId}
+                verifiedPatientName={activeVerifiedName}
+                pendingHandoffCount={pendingHandoffs.length}
+                events={mergedEvents}
+                appointments={overview?.appointments ?? []}
+                mobileTab={mobileCallTab}
+              />
             </div>
 
-            {/* Sidebar Secondary Views (cleanly separated off the main Call screen) */}
             {sectionView !== "call" && (
-              <div className="admin-panel-wrap">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div ref={secondaryRef} className="secondary-view-wrap">
+                <div className="view-header-bar">
                   <button
                     type="button"
                     className="btn subtle"
-                    style={{ minHeight: 44 }}
+                    style={{ minHeight: 42 }}
                     onClick={() => navigateById("call")}
                   >
-                    <ArrowLeft size={14} aria-hidden="true" /> Back to Call
+                    <ArrowLeft size={14} aria-hidden="true" /> Back to Voice Desk
                   </button>
-                  {livekitConn && (
-                    <span className="pill green">Voice call active in background</span>
-                  )}
+                  {livekitConn && <span className="pill green">Voice call active in background</span>}
                 </div>
 
                 {sectionView === "metrics" && (
@@ -770,39 +1153,152 @@ export default function App() {
                 )}
 
                 {sectionView === "patients" && (
-                  <section className="card" aria-labelledby="demo-patients-heading">
-                    <div className="card-header">
-                      <h2 id="demo-patients-heading" className="card-title">
-                        <Users size={16} color="#2dd4bf" aria-hidden="true" /> Demo Patients
-                      </h2>
-                      <span className="pill">Click to copy details</span>
-                    </div>
-                    <div style={{ fontSize: 13, color: "var(--muted)" }}>
-                      Use any synthetic test caller below when VeriDesk asks for your phone number and 4-digit PIN.
-                    </div>
-                    {SYNTHETIC_CALLERS.map((p) => (
-                      <div key={p.id} className="toggle-row">
-                        <div style={{ minWidth: 0 }}>
-                          <strong>
-                            {p.id} · {p.name}
-                          </strong>
-                          <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                            Phone <code>{p.phone}</code> · PIN <code>{p.pin}</code> ({p.note})
+                  <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+                    <section className="panel-surface" aria-labelledby="demo-patients-heading">
+                      <div className="panel-header">
+                        <div>
+                          <h2 id="demo-patients-heading" className="panel-title">
+                            <Users size={16} color="#2dd4bf" aria-hidden="true" /> Synthetic Patient Profiles
+                          </h2>
+                          <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 3 }}>
+                            Click Copy Phrase on any test patient to supply their registered phone and 4-digit PIN on a call.
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ minHeight: 44 }}
-                          onClick={() => copyPatientInfo(p.id, p.phone, p.pin)}
-                          aria-label={`Copy details for ${p.name}`}
-                        >
-                          {copiedPatientId === p.id ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-                          {copiedPatientId === p.id ? "Copied" : "Copy"}
-                        </button>
                       </div>
-                    ))}
-                  </section>
+
+                      <div className="patient-grid">
+                        {SYNTHETIC_CALLERS.map((p) => {
+                          const initials = p.name
+                            .split(" ")
+                            .map((w) => w[0])
+                            .join("")
+                            .slice(0, 2);
+                          return (
+                            <div key={p.id} className="patient-id-card">
+                              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                                <span className="patient-avatar" aria-hidden="true">
+                                  {initials}
+                                </span>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontWeight: 700, fontSize: 14, color: "var(--ink-primary)" }}>{p.name}</div>
+                                  <div className="mono" style={{ fontSize: 11.5, color: "var(--verdigris-400)" }}>
+                                    {p.id}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns: "1fr 1fr",
+                                  gap: 8,
+                                  padding: "8px 10px",
+                                  borderRadius: 8,
+                                  background: "var(--surface-elevated)",
+                                  border: "1px solid var(--line-subtle)",
+                                }}
+                              >
+                                <div>
+                                  <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>PHONE</div>
+                                  <div className="mono" style={{ fontSize: 12.5, color: "var(--ink-primary)" }}>
+                                    {p.phone}
+                                  </div>
+                                </div>
+                                <div>
+                                  <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>4-DIGIT PIN</div>
+                                  <div className="mono" style={{ fontSize: 12.5, color: "var(--ink-primary)" }}>
+                                    {p.pin}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>{p.note}</span>
+                                <button
+                                  type="button"
+                                  className="btn subtle"
+                                  style={{ minHeight: 38 }}
+                                  onClick={() => copyPatientInfo(p.id, p.phone, p.pin)}
+                                  aria-label={`Copy details for ${p.name}`}
+                                >
+                                  {copiedPatientId === p.id ? <Check size={14} color="#34d399" aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                                  {copiedPatientId === p.id ? "Copied" : "Copy Phrase"}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+
+                    <section className="panel-surface" aria-labelledby="clinic-doctors-heading">
+                      <div className="panel-header">
+                        <div>
+                          <h2 id="clinic-doctors-heading" className="panel-title">
+                            <Stethoscope size={16} color="#2dd4bf" aria-hidden="true" /> Clinic Doctors &amp; Consultation Fees
+                          </h2>
+                          <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 3 }}>
+                            Shop 12, Shanti Residency, Station Road, Vasai West · Verified schedules used by voice reception.
+                          </div>
+                        </div>
+                        <span className="pill green">Mon–Sat · 9:00 AM – 8:00 PM IST</span>
+                      </div>
+
+                      <div className="doctor-directory-grid">
+                        {(overview?.doctors?.length
+                          ? overview.doctors.map((d) => ({
+                              id: d.id,
+                              name: d.name,
+                              specialty: `${d.specialty} · ${d.default_service}`,
+                              fee: `Rs. ${d.fee_inr}`,
+                              hours:
+                                d.id === "DOC-MEHTA"
+                                  ? "General consultations, fever & routine checkups"
+                                  : d.id === "DOC-SHARMA"
+                                    ? "General consultations (MD), dental cleaning & checkups"
+                                    : "Specialist care, diagnostics & Sun 7–9 AM fasting blood panels",
+                            }))
+                          : [
+                              {
+                                id: "DOC-MEHTA",
+                                name: "Dr. Ananya Mehta (MD)",
+                                specialty: "General Physician (MD) · Consultation",
+                                fee: "Rs. 500",
+                                hours: "General consultations, fever & routine checkups",
+                              },
+                              {
+                                id: "DOC-SHARMA",
+                                name: "Dr. Rohan Sharma (MD)",
+                                specialty: "General Physician (MD) & Dental Care · Dental Cleaning & Consultation",
+                                fee: "Rs. 600",
+                                hours: "General consultations (MD), dental cleaning & checkups",
+                              },
+                              {
+                                id: "DOC-NAIR",
+                                name: "Dr. Priya Nair (Specialist)",
+                                specialty: "Specialist · Diagnostics & Pathology",
+                                fee: "Rs. 400",
+                                hours: "Specialist care, diagnostics & Sun 7–9 AM fasting blood panels",
+                              },
+                            ]
+                        ).map((doc) => (
+                          <div key={doc.id} className="patient-id-card" style={{ gap: 10 }}>
+                            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontWeight: 700, fontSize: 14, color: "var(--ink-primary)" }}>{doc.name}</div>
+                                <div className="mono" style={{ fontSize: 11.5, color: "var(--verdigris-400)", marginTop: 2 }}>
+                                  {doc.id}
+                                </div>
+                              </div>
+                              <span className="pill cyan" style={{ flexShrink: 0 }}>{doc.fee}</span>
+                            </div>
+                            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", fontWeight: 500 }}>{doc.specialty}</div>
+                            <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.45 }}>{doc.hours}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  </div>
                 )}
 
                 {sectionView === "operator" && (
@@ -811,8 +1307,7 @@ export default function App() {
                     connected={Boolean(livekitConn)}
                     events={mergedEvents}
                     onRefresh={() => {
-                      fetchOverview();
-                      fetchSession();
+                      void syncBackend();
                     }}
                     onJoinAsOperator={(url, token, roomName) => setOperatorConn({ url, token, roomName })}
                     controlledTab={operatorTab}
@@ -823,9 +1318,39 @@ export default function App() {
                 )}
               </div>
             )}
-          </div>
-        </main>
+          </main>
+        </div>
       </div>
+
+      <LegalModal
+        activeTab={legalTab}
+        onTabChange={setLegalTab}
+        onClose={() => setLegalTab(null)}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        sessionToken={sessionToken}
+        verifiedPatientId={liveVerified.id}
+        verifiedPatientName={activeVerifiedName}
+        activePhoneHint={patientHint?.phone ?? null}
+        onClose={() => setSettingsOpen(false)}
+        onPinResetSuccess={(pid, pname) => {
+          setPatientHint((prev) => {
+            const nextHint: PatientDisplayHint = {
+              patientId: pid,
+              patientName: pname,
+              phone: prev?.phone ?? null,
+            };
+            try {
+              window.localStorage?.setItem(PATIENT_HINT_STORAGE_KEY, JSON.stringify(nextHint));
+            } catch {
+              // Storage unavailable
+            }
+            return nextHint;
+          });
+        }}
+      />
 
       {operatorConn && (
         <div className="operator-joined-toast">

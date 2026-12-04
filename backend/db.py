@@ -278,9 +278,9 @@ SEED_PATIENTS = [
 ]
 
 SEED_DOCTORS = [
-    ("DOC-MEHTA", "Dr. Ananya Mehta", "General Physician", "Consultation", 500),
-    ("DOC-SHARMA", "Dr. Rohan Sharma", "Dentist", "Dental Cleaning", 600),
-    ("DOC-NAIR", "Dr. Priya Nair", "Diagnostics & Pathology", "Blood Panel", 400),
+    ("DOC-MEHTA", "Dr. Ananya Mehta (MD)", "General Physician (MD)", "Consultation", 500),
+    ("DOC-SHARMA", "Dr. Rohan Sharma (MD)", "General Physician (MD) & Dental Care", "Dental Cleaning & Consultation", 600),
+    ("DOC-NAIR", "Dr. Priya Nair (Specialist)", "Specialist · Diagnostics & Pathology", "Blood Panel & Specialist Consultation", 400),
 ]
 
 SEED_KB_FACTS = [
@@ -302,8 +302,8 @@ SEED_KB_FACTS = [
         "KB-SERVICES",
         "services",
         "Available Services and Fees",
-        "We offer General Physician Consultation with Dr. Ananya Mehta (Rs. 500), Dental Cleaning and Checkup with Dr. Rohan Sharma (Rs. 600), "
-        "and Diagnostic Blood Panel with Dr. Priya Nair (Rs. 400).",
+        "We offer General Physician (MD) Consultation with Dr. Ananya Mehta (MD) (Rs. 500), General Physician (MD) & Dental Cleaning with Dr. Rohan Sharma (MD) (Rs. 600), "
+        "and Specialist & Diagnostic Blood Panel with Dr. Priya Nair (Specialist) (Rs. 400).",
     ),
     (
         "KB-FASTING",

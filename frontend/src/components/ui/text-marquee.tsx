@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { cn } from "../../lib/utils.ts";
 
 export interface TextMarqueeProps {
@@ -14,9 +14,14 @@ export interface TextMarqueeProps {
 }
 
 const MARQUEE_STYLES = `
-@keyframes vd-marquee-slide-vertical {
+@keyframes vd-lang-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
   to {
-    translate: 0 var(--vd-marquee-dest);
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 .vd-marquee {
@@ -24,6 +29,7 @@ const MARQUEE_STYLES = `
   position: relative;
   align-items: center;
   max-width: 100%;
+  min-width: 0;
 }
 .vd-marquee__row {
   display: inline-flex;
@@ -33,6 +39,7 @@ const MARQUEE_STYLES = `
   gap: 8px;
   overflow: hidden;
   max-width: 100%;
+  min-width: 0;
 }
 .vd-marquee__affix {
   display: inline-flex;
@@ -42,35 +49,28 @@ const MARQUEE_STYLES = `
 }
 .vd-marquee__viewport {
   position: relative;
-  width: auto;
+  display: inline-flex;
+  align-items: center;
   overflow: hidden;
   min-width: 0;
 }
-.vd-marquee__track {
-  position: relative;
-  height: 100%;
-  width: max-content;
-}
 .vd-marquee__item {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   white-space: nowrap;
-  will-change: transform;
+  line-height: 1.4;
+  animation: vd-lang-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 @media (prefers-reduced-motion: reduce) {
   .vd-marquee__item {
     animation: none !important;
-    translate: 0 0 !important;
-  }
-  .vd-marquee__item:not(:first-child) {
-    display: none !important;
   }
 }
 `;
 
 export function TextMarquee({
   children,
-  speed = 1,
+  speed = 1.6,
   className,
   prefix,
   suffix,
@@ -79,8 +79,22 @@ export function TextMarquee({
 }: TextMarqueeProps) {
   const items = React.Children.toArray(children);
   const count = items.length;
+  const [activeIdx, setActiveIdx] = useState(0);
   const resolvedHeight = height ?? itemHeight;
-  const safeSpeed = Number.isFinite(speed) && speed > 0 ? speed : 1;
+  const dwellMs = Math.max(1400, Math.round((Number.isFinite(speed) && speed > 0 ? speed : 1.5) * 1600));
+
+  useEffect(() => {
+    if (count <= 1) return;
+    if (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setActiveIdx((prev) => (prev + 1) % count);
+    }, dwellMs);
+    return () => window.clearInterval(id);
+  }, [count, dwellMs]);
+
+  const current = items[activeIdx % Math.max(count, 1)] ?? null;
 
   return (
     <>
@@ -88,38 +102,10 @@ export function TextMarquee({
       <div className={cn("vd-marquee", className)}>
         <div className="vd-marquee__row">
           {prefix && <div className="vd-marquee__affix">{prefix}</div>}
-          <div
-            className="vd-marquee__viewport"
-            style={{
-              height: `${resolvedHeight}px`,
-              maskImage: "linear-gradient(to bottom, transparent 0%, black 25%, black 75%, transparent 100%)",
-              WebkitMaskImage: "linear-gradient(to bottom, transparent 0%, black 25%, black 75%, transparent 100%)",
-            }}
-          >
-            <div className="vd-marquee__track">
-              {items.map((child, index) => (
-                <div
-                  key={index}
-                  className="vd-marquee__item"
-                  style={
-                    {
-                      height: `${itemHeight}px`,
-                      "--vd-marquee-origin": `calc((${count} - ${index}) * 100%)`,
-                      "--vd-marquee-dest": `calc((${index} + 1) * -100%)`,
-                      "--vd-marquee-duration": `${safeSpeed * Math.max(count, 1)}s`,
-                      "--vd-marquee-delay": `calc((var(--vd-marquee-duration) / ${Math.max(count, 1)}) * ${index} - var(--vd-marquee-duration))`,
-                      translate: "0 var(--vd-marquee-origin)",
-                      animation:
-                        count > 1
-                          ? "vd-marquee-slide-vertical var(--vd-marquee-duration) var(--vd-marquee-delay) infinite linear"
-                          : undefined,
-                    } as React.CSSProperties & Record<`--${string}`, string>
-                  }
-                >
-                  {child}
-                </div>
-              ))}
-            </div>
+          <div className="vd-marquee__viewport" style={{ minHeight: `${resolvedHeight}px` }}>
+            <span key={activeIdx} className="vd-marquee__item">
+              {current}
+            </span>
           </div>
           {suffix && <div className="vd-marquee__affix">{suffix}</div>}
         </div>

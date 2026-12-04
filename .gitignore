@@ -21,5 +21,7 @@ frontend/node_modules/
 frontend/dist/
 *.tsbuildinfo
 
-# IDE / Agent scratch
+# IDE / Agent scratch & runtime logs
 .qodo/
+logs/
+*.log

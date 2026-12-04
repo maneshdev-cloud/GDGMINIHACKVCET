@@ -427,6 +427,42 @@ def test_fastapi_rest_endpoints_and_provider_factory(tmp_path: Path, monkeypatch
     assert build_llm("sarvam") is not None
 
 
+def test_rate_limiting_and_payload_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify per-IP sliding-window 429 rate limiting and 1 MB max body size guard."""
+    import importlib
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "ratelimit.db"))
+    monkeypatch.setenv("VERIDESK_RATE_LIMIT_ENABLED", "1")
+
+    import backend.main as main_mod
+
+    importlib.reload(main_mod)
+    main_mod.reset_rate_limiter()
+    client = TestClient(main_mod.app)
+
+    # Strict endpoint (/api/call/start): 20 req/min allowed, 21st returns 429 + Retry-After
+    for _ in range(20):
+        res = client.post("/api/call/start")
+        assert res.status_code == 200
+    limited = client.post("/api/call/start")
+    assert limited.status_code == 429
+    assert int(limited.headers.get("retry-after", "0")) >= 1
+
+    # Standard bucket (/api/overview) uses an independent bucket
+    ov_res = client.get("/api/overview")
+    assert ov_res.status_code == 200
+
+    # Request body exceeding 1 MB must return 413 Payload Too Large
+    main_mod.reset_rate_limiter()
+    oversized = client.post(
+        "/api/chaos",
+        content=("x" * (1_048_576 + 128)).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Operator-Key": "veridesk-op-demo"},
+    )
+    assert oversized.status_code == 413
+
+
 def test_optional_sarvam_graceful_fallback(monkeypatch: pytest.MonkeyPatch):
     """Verify SPEECH_PROVIDER=sarvam and LLM_PROVIDER=sarvam degrade cleanly if SARVAM_API_KEY is absent."""
     from agent.providers import (
@@ -545,5 +581,209 @@ def test_env_example_has_placeholders_only():
 
     gitignore_txt = (root / ".gitignore").read_text(encoding="utf-8")
     assert ".env" in gitignore_txt
+
+
+def test_phone_first_lookup_new_registration_same_pin_and_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify phone-first lookup, collision-free hashed new-patient registration, and Settings PIN reset."""
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "patient_flow.db"))
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+    from agent.worker import ALLOWED_MCP_TOOLS
+
+    assert "check_patient_by_phone" in ALLOWED_MCP_TOOLS
+    assert "register_patient" in ALLOWED_MCP_TOOLS
+
+    importlib.reload(main_mod)
+    client = TestClient(main_mod.app)
+    svc = main_mod.clinic
+    conn = main_mod.conn
+
+    svc.register_session("sess-new-1", "room-new-1")
+    svc.register_session("sess-new-2", "room-new-2")
+
+    # 1. Phone lookup never leaks private details and distinguishes new vs existing
+    existing_chk = svc.check_patient_by_phone("+91 98201 11222", session_token="sess-new-1")
+    assert existing_chk["exists"] is True
+    assert "name" not in existing_chk and "pin" not in existing_chk and "patient_id" not in existing_chk
+
+    new_chk = svc.check_patient_by_phone("9876543210", session_token="sess-new-1")
+    assert new_chk["exists"] is False
+    assert new_chk["valid_phone"] is True
+
+    # 2. Two distinct callers register cleanly with the exact same 4-digit PIN (hashed independently)
+    reg1 = svc.register_patient("sess-new-1", "Riya Deshmukh", "9876543210", "4242")
+    reg2 = svc.register_patient("sess-new-2", "Kabir Kulkarni", "9876500000", "4242")
+    assert reg1["ok"] is True and reg1["registered"] is True and reg1["verified"] is True
+    assert reg2["ok"] is True and reg2["registered"] is True and reg2["verified"] is True
+    assert reg1["patient_id"] != reg2["patient_id"]
+
+    row1 = conn.execute("SELECT pin FROM patients WHERE id = ?", (reg1["patient_id"],)).fetchone()
+    row2 = conn.execute("SELECT pin FROM patients WHERE id = ?", (reg2["patient_id"],)).fetchone()
+    assert row1["pin"].startswith("pbkdf2_sha256$") and row1["pin"] != "4242"
+    assert row2["pin"].startswith("pbkdf2_sha256$") and row2["pin"] != row1["pin"]
+
+    # Duplicate phone refuses cleanly without overwriting
+    dup = svc.register_patient("sess-new-2", "Other Person", "9876543210", "1111")
+    assert dup["ok"] is False and dup["error"] == "PHONE_ALREADY_REGISTERED"
+
+    # Immediate same-call booking succeeds without re-authenticating
+    slot = svc.list_available_slots("Mehta")["slots"][0]["slot_id"]
+    booked = svc.book_appointment("sess-new-1", slot, confirmed=True, idempotency_key="k-riya-1")
+    assert booked["ok"] is True and booked["db_verified"] is True
+
+    # 3. Settings-based PIN reset updates PBKDF2 hash without affecting other caller sharing old PIN
+    unauth_reset = client.post("/api/patient/reset-pin", json={"phone": "9876543210", "new_pin": "8765"})
+    assert unauth_reset.status_code == 401
+
+    bad_fmt = client.post("/api/patient/reset-pin", json={"session_token": "sess-new-1", "new_pin": "12"})
+    assert bad_fmt.status_code == 422
+
+    ok_reset = client.post(
+        "/api/patient/reset-pin",
+        json={"session_token": "sess-new-1", "patient_id": reg1["patient_id"], "new_pin": "8765"},
+    )
+    assert ok_reset.status_code == 200 and ok_reset.json()["ok"] is True
+
+    updated_hash = conn.execute("SELECT pin FROM patients WHERE id = ?", (reg1["patient_id"],)).fetchone()["pin"]
+    assert updated_hash.startswith("pbkdf2_sha256$") and updated_hash != row1["pin"]
+
+    # Old PIN rejected for Riya, new PIN works; Kabir still unaffected with 4242
+    svc.register_session("sess-verify-check", "room-v")
+    assert svc.verify_caller("sess-verify-check", "9876543210", "4242")["verified"] is False
+    assert svc.verify_caller("sess-verify-check", "9876543210", "8765")["verified"] is True
+    assert svc.verify_caller("sess-verify-check", "9876500000", "4242")["verified"] is True
+
+
+def test_three_doctor_roster_and_md_smart_alternatives(clinic_env):
+    """Verify 3-doctor setup (2 MD + 1 Specialist), smart cross-MD slot fallback, and prompt onboarding rules."""
+    conn, svc, _ = clinic_env
+    docs = conn.execute("SELECT id, name, specialty FROM doctors ORDER BY id ASC").fetchall()
+    assert len(docs) == 3
+    md_docs = [d for d in docs if "MD" in d["specialty"]]
+    spec_docs = [d for d in docs if "Specialist" in d["specialty"]]
+    assert len(md_docs) == 2
+    assert len(spec_docs) == 1
+
+    # Tomorrow 10:00 AM with Dr. Mehta (MD) is pre-booked (APT-1001) -> should return BOTH Dr. Mehta next + Dr. Sharma (MD) 10 AM
+    res = svc.list_available_slots("Dr. Mehta", "tomorrow at 10 AM")
+    assert res["exact_match"] is False
+    alt_doc_ids = {a["doctor_id"] for a in res["alternatives"]}
+    assert "DOC-MEHTA" in alt_doc_ids
+    assert "DOC-SHARMA" in alt_doc_ids
+    assert any(a["doctor_id"] == "DOC-SHARMA" and a["slot_id"].endswith("-1000") for a in res["alternatives"])
+
+    # Verify agent prompt enforces phone-first onboarding, PIN safety reminder, and voice PIN reset redirect
+    agent = ClinicConcierge()
+    instr = agent.instructions
+    assert "check_patient_by_phone" in instr
+    assert "register_patient" in instr
+    assert "Yeh aapka secret PIN hai" in instr
+    assert "Please keep this 4-digit PIN private" in instr
+    assert "go to Settings in the app and tap Reset PIN" in instr
+
+
+def test_specialist_waitlist_and_callback_ticket(clinic_env):
+    """When Specialist Dr. Nair's day is full, flag waitlist_eligible and log priority callback ticket cleanly."""
+    from datetime import date, timedelta
+    from backend.nlu import parse_doctor_id
+
+    conn, svc, _ = clinic_env
+
+    # Dr. Kapoor alias maps to Specialist DOC-NAIR alongside Dr. Priya Nair
+    assert parse_doctor_id("Dr. Kapoor") == "DOC-NAIR"
+
+    tomorrow_str = (date.today() + timedelta(days=1)).isoformat()
+    initial = svc.list_available_slots("Dr. Kapoor", "tomorrow at 10 AM")
+    assert initial["waitlist_eligible"] is False
+
+    # Fill every DOC-NAIR slot on tomorrow's date so zero specialist slots remain open
+    conn.execute(
+        "UPDATE slots SET status = 'BOOKED' WHERE doctor_id = 'DOC-NAIR' AND SUBSTR(start_iso, 1, 10) = ?",
+        (tomorrow_str,),
+    )
+    conn.commit()
+
+    full_res = svc.list_available_slots("Dr. Nair", "tomorrow at 10 AM")
+    assert full_res["exact_match"] is False
+    assert not any(
+        s["doctor_id"] == "DOC-NAIR" and s["start_iso"][:10] == tomorrow_str
+        for s in full_res["slots"]
+    )
+    assert full_res["waitlist_eligible"] is True
+    assert full_res["requested_doctor_id"] == "DOC-NAIR"
+    assert full_res["requested_date"] == tomorrow_str
+
+    # Create specialist priority callback / waitlist ticket without altering SQLite schema
+    ticket = svc.create_handoff_ticket(
+        session_token="sess-aarav",
+        reason="Specialist Dr. Priya Nair fully booked on requested date",
+        intent="specialist_waitlist",
+        summary_points=["Requested specialist consultation for tomorrow morning", "Agreed to priority callback"],
+        preferred_doctor="Dr. Priya Nair (Specialist)",
+        caller_phone="9820111222",
+        preferred_date=tomorrow_str,
+    )
+    assert ticket["status"] == "CALLBACK_TICKET"
+    assert ticket["waitlist_logged"] is True
+    assert ticket["ticket_id"].startswith("TCK-")
+
+    row = conn.execute(
+        "SELECT intent, summary_json FROM handoff_tickets WHERE id = ?",
+        (ticket["ticket_id"],),
+    ).fetchone()
+    assert row is not None
+    assert row["intent"] == "specialist_waitlist"
+    payload = json.loads(row["summary_json"])
+    assert payload["caller_phone"] == "9820111222"
+    assert payload["preferred_date"] == tomorrow_str
+
+
+@pytest.mark.asyncio
+async def test_idle_silence_nudge_and_bilingual_phrases():
+    """Verify 15s + 15s idle quota timers, activity reset, and multilingual nudge/disconnect helpers."""
+    from agent.concierge import IDLE_NUDGE_FIRST_SECONDS, IDLE_NUDGE_SECOND_SECONDS
+
+    assert IDLE_NUDGE_FIRST_SECONDS == 15.0
+    assert IDLE_NUDGE_SECOND_SECONDS == 15.0
+
+    agent = ClinicConcierge()
+    assert agent.idle_nudge_stage == 0
+    en_nudge = agent.idle_nudge_phrase()
+    en_bye = agent.idle_disconnect_phrase()
+    assert isinstance(en_nudge, str) and len(en_nudge.strip()) > 10
+    assert isinstance(en_bye, str) and len(en_bye.strip()) > 10
+
+    agent.idle_nudge_stage = 1
+    agent.note_caller_activity()
+    assert agent.idle_nudge_stage == 0
+
+    # Hindi caller turn updates active language & yields valid non-empty localized/bilingual phrases
+    turn_hi = ChatContext(items=[ChatMessage(role="system", content=["sys"])])
+    await agent.on_user_turn_completed(turn_hi, ChatMessage(role="user", content=["नमस्ते, मुझे कल अपॉइंटमेंट चाहिए"]))
+    assert len(agent.idle_nudge_phrase().strip()) > 10
+    assert len(agent.idle_disconnect_phrase().strip()) > 10
+
+    # Marathi caller turn yields valid non-empty phrase and preserves safety gates
+    turn_mr = ChatContext(items=[ChatMessage(role="system", content=["sys"])])
+    await agent.on_user_turn_completed(turn_mr, ChatMessage(role="user", content=["नमस्कार, मला उद्या सकाळी अपॉइंटमेंट हवी आहे"]))
+    assert len(agent.idle_nudge_phrase().strip()) > 10
+    assert len(agent.idle_disconnect_phrase().strip()) > 10
+
+
+def test_adaptive_flow_and_safety_gates_preserved():
+    """Ensure goal-driven prompt + slang de-escalation keep DB receipt and clinical safety gates intact."""
+    agent = ClinicConcierge()
+    instr = agent.instructions
+    assert "list_available_slots" in instr
+    assert "create_handoff_ticket" in instr
+    assert "108" in instr or "emergency" in instr.lower()
+
+    agent.reset_for_new_turn()
+    _, allowed, reason = agent.enforce_response_gate("Sure, your appointment is confirmed for tomorrow at 10 AM.")
+    assert allowed is False
+    assert reason == "NO_CURRENT_TURN_DB_RECEIPT"
+
+
 
 

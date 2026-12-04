@@ -294,6 +294,12 @@ const navigationStyles = `
   border-block-start: 1px solid var(--gn-line);
   border-radius: 0 0 14px 14px;
 }
+.gn-sidebar-footer {
+  flex-shrink: 0;
+  margin-block-start: auto;
+  padding-block-start: 10px;
+  border-block-start: 1px solid var(--gn-line);
+}
 .gn-sidebar-account[aria-current] { background: var(--gn-selection); }
 .gn-sidebar-avatar { border-radius: 50%; font-size: .6875rem; font-weight: 750; }
 .gn-sidebar-account > svg { margin-inline-start: auto; }
@@ -563,6 +569,7 @@ type ExpandableGlassSidebarProps = NavigationGlassProps & {
   brand?: string;
   brandDetail?: string;
   brandIcon?: ReactNode;
+  footer?: ReactNode;
   account?: { id?: string; name: string; detail: string; initials: string; href: string };
   expanded?: boolean;
   defaultExpanded?: boolean;
@@ -574,7 +581,7 @@ type ExpandableGlassSidebarProps = NavigationGlassProps & {
 };
 
 function LiquidGlassExpandableSidebar({
-  groups, activeId, brand = "Workspace", brandDetail, brandIcon, account, expanded: controlled,
+  groups, activeId, brand = "Workspace", brandDetail, brandIcon, footer, account, expanded: controlled,
   defaultExpanded = true, defaultClosedIds, accordion = true, onExpandedChange, onNavigate, motion = true, selectionLight = 1, effects, ...material
 }: ExpandableGlassSidebarProps) {
   const [localExpanded, setLocalExpanded] = useState(defaultExpanded);
@@ -775,6 +782,11 @@ function LiquidGlassExpandableSidebar({
             {hasResults && query && "Matching sections shown."}
           </p>
         </div>
+        {footer && expanded && (
+          <div className="gn-sidebar-footer">
+            {footer}
+          </div>
+        )}
         {account && (
           <a className="gn-sidebar-account" href={account.href} aria-label={expanded ? undefined : account.name}
             aria-current={currentAccount ? "page" : undefined}

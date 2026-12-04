@@ -23,8 +23,10 @@ export interface ThinkingPillProps extends Omit<React.HTMLAttributes<HTMLDivElem
   colors?: string[]
   /** When false the aurora fades out and the pill rests as dark glass. */
   active?: boolean
-  /** A soft light glint sweeping across the label. */
+  /** Retained for API compatibility; shimmer overlay is disabled so label text stays crisp. */
   shimmer?: boolean
+  /** Optional normalized audio energy (0..1) that modulates aurora drift speed. */
+  energy?: number
 }
 
 // Band colours sampled from the reference just under the wave crest, left to right.
@@ -36,8 +38,8 @@ const DEFAULT_COLORS = [
 // number of cycles in LOOP seconds, so frame LOOP is frame 0.
 const LOOP = 12
 const STOPS = 10
-// Label size as a fraction of the pill height, tuned so compact top-right pills fit 20-char labels cleanly.
-const FONT = 0.29
+// Label size as a fraction of the pill height, tuned for crisp legibility inside the dark glass badge.
+const FONT = 0.305
 const TAU = Math.PI * 2
 
 const VERT = `
@@ -221,7 +223,8 @@ export function ThinkingPill({
   speed = 1,
   colors = DEFAULT_COLORS,
   active = true,
-  shimmer = true,
+  shimmer: _shimmer = false,
+  energy = 0,
   className,
   style,
   ...props
@@ -229,10 +232,10 @@ export function ThinkingPill({
   const h = height ?? Math.round(width * 0.3)
   const canvasRef = React.useRef<HTMLCanvasElement>(null)
   const textRef = React.useRef<HTMLSpanElement>(null)
-  const labelRef = React.useRef<HTMLSpanElement>(null)
   const dotRefs = React.useRef<(HTMLSpanElement | null)[]>([])
   const activeRef = React.useRef(active)
   const speedRef = React.useRef(speed)
+  const energyRef = React.useRef(energy)
   const colorsRef = React.useRef(colors)
   const colorKey = colors.join("|")
   const kickRef = React.useRef<() => void>(() => {})
@@ -250,6 +253,10 @@ export function ThinkingPill({
     speedRef.current = speed
     kickRef.current()
   }, [speed])
+
+  React.useEffect(() => {
+    energyRef.current = Math.max(0, Math.min(1, energy))
+  }, [energy])
 
   React.useEffect(() => {
     colorsRef.current = colors
@@ -277,7 +284,7 @@ export function ThinkingPill({
     const lose = gl.getExtension("WEBGL_lose_context")
 
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.25)
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
     const pw = Math.round(width * dpr)
     const phh = Math.round(h * dpr)
 
@@ -363,7 +370,6 @@ export function ThinkingPill({
         el.style.opacity = ""
         el.style.transform = ""
       })
-      if (labelRef.current) labelRef.current.style.backgroundPosition = "100% 0"
     }
 
     function onLost(e: Event) {
@@ -392,9 +398,28 @@ export function ThinkingPill({
       if (visible && inView && !raf && prog) {
         last = performance.now()
         raf = requestAnimationFrame(frame)
+      } else if (!visible && raf) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+    }
+    const onPageHide = () => {
+      visible = false
+      if (raf) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+    }
+    const onPageShow = () => {
+      visible = document.visibilityState === "visible"
+      if (visible && inView && !raf && prog) {
+        last = performance.now()
+        raf = requestAnimationFrame(frame)
       }
     }
     document.addEventListener("visibilitychange", onVisibility)
+    window.addEventListener("pagehide", onPageHide)
+    window.addEventListener("pageshow", onPageShow)
 
     function frame(now: number) {
       raf = 0
@@ -410,7 +435,8 @@ export function ThinkingPill({
       const dt = Math.min((now - last) / 1000, 0.1)
       last = now
       if (!reduce) {
-        phase = (phase + (dt * TAU * Math.max(speedRef.current, 0)) / LOOP) % TAU
+        const dynamicSpeed = Math.max(speedRef.current, 0) * (1 + energyRef.current * 0.9)
+        phase = (phase + (dt * TAU * dynamicSpeed) / LOOP) % TAU
       }
       const ph = reduce ? 0 : phase
       on = reduce ? target : on + (target - on) * (1 - Math.exp(-dt * 6))
@@ -431,12 +457,7 @@ export function ThinkingPill({
         el.style.opacity = String(0.4 + 0.6 * w)
         el.style.transform = live ? `translateY(${(-0.035 * w * w).toFixed(4)}em)` : ""
       })
-      if (labelRef.current) {
-        // A glint crosses the label twice per loop and rests off the word in between.
-        const g = live ? ((ph / TAU) * 2) % 1 : 0
-        labelRef.current.style.backgroundPosition = `${(100 - Math.min(g * 1.6, 1) * 100).toFixed(2)}% 0`
-      }
-      if (textRef.current) textRef.current.style.opacity = String(0.6 + 0.4 * on)
+      if (textRef.current) textRef.current.style.opacity = String(0.75 + 0.25 * on)
 
       // Keep drawing while it moves; at rest (reduced motion or inactive) stop once the fade lands.
       if (inView && visible && (live || on !== target)) raf = requestAnimationFrame(frame)
@@ -473,6 +494,8 @@ export function ThinkingPill({
       updateColorsRef.current = () => {}
       io.disconnect()
       document.removeEventListener("visibilitychange", onVisibility)
+      window.removeEventListener("pagehide", onPageHide)
+      window.removeEventListener("pageshow", onPageShow)
       canvas.removeEventListener("webglcontextlost", onLost)
       canvas.removeEventListener("webglcontextrestored", onRestored)
       // Release the GPU context only once the canvas has really left the page. A re-run on this
@@ -602,64 +625,53 @@ export function ThinkingPill({
           whiteSpace: "nowrap",
           fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif',
           fontSize: h * FONT,
-          fontWeight: 450,
-          letterSpacing: "0.008em",
-          lineHeight: 1,
-          color: "#fff",
-          // The fallback's blurred band can run light behind the label, so there a soft dark halo keeps it legible.
-          textShadow: fallback
-            ? "0 0 0.18em rgba(255,255,255,0.22), 0 0 0.06em rgba(13,5,33,0.75), 0 0 0.16em rgba(13,5,33,0.6), 0 0.02em 0.45em rgba(13,5,33,0.45)"
-            : "0 0 0.18em rgba(255,255,255,0.22)",
+          fontWeight: 600,
+          letterSpacing: "0.01em",
+          lineHeight: 1.3,
+          color: "#ffffff",
           pointerEvents: "none",
           userSelect: "none",
         }}
       >
+        {/* Dark glass badge behind text guarantees crisp >7:1 contrast across every aurora wave crest */}
         <span
           ref={textRef}
           style={{
-            display: "flex",
-            alignItems: "baseline",
-            // The WebGL loop drives this; the CSS fallback dims it here instead.
-            ...(fallback ? { opacity: active ? 1 : 0.6, transition: "opacity 0.6s ease" } : null),
+            display: "inline-flex",
+            alignItems: "center",
+            maxWidth: "calc(100% - 10px)",
+            padding: h < 36 ? "2px 11px" : "3px 14px",
+            borderRadius: "9999px",
+            background: "rgba(6, 10, 22, 0.72)",
+            backdropFilter: "blur(6px)",
+            WebkitBackdropFilter: "blur(6px)",
+            border: "1px solid rgba(255, 255, 255, 0.12)",
+            boxShadow: "0 1px 6px rgba(0, 0, 0, 0.45)",
+            ...(fallback ? { opacity: active ? 1 : 0.75, transition: "opacity 0.6s ease" } : null),
           }}
         >
-          <span key={label} className="vd-pill-label-glide" style={{ position: "relative" }}>
+          <span
+            key={label}
+            className="vd-pill-label-glide"
+            style={{
+              display: "inline-block",
+              maxWidth: "100%",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              textShadow: "0 1px 2px rgba(0, 0, 0, 0.6)",
+            }}
+          >
             {label}
-            {shimmer && (
-              <span
-                ref={labelRef}
-                aria-hidden="true"
-                style={{
-                  position: "absolute",
-                  left: 0,
-                  top: "-0.2em",
-                  padding: "0.2em 0",
-                  color: "transparent",
-                  // This copy sits over the label, so it keeps only the light glow, never the fallback's dark halo.
-                  textShadow: fallback ? "0 0 0.18em rgba(255,255,255,0.22)" : undefined,
-                  // A band of light, a third as wide as the gradient, so it can rest off the word between passes.
-                  backgroundImage: "linear-gradient(100deg, transparent 0 41%, rgba(255,255,255,0.9) 50%, transparent 59% 100%)",
-                  backgroundSize: "300% 100%",
-                  backgroundPosition: "100% 0",
-                  WebkitBackgroundClip: "text",
-                  backgroundClip: "text",
-                  // Blurred, the clipped band turns into a glow that hugs the letters it passes.
-                  filter: "blur(0.06em)",
-                }}
-              >
-                {label}
-              </span>
-            )}
           </span>
           {dots && (
-            <span aria-hidden="true" style={{ display: "flex" }}>
+            <span aria-hidden="true" style={{ display: "inline-flex", flexShrink: 0 }}>
               {[0, 1, 2].map((i) => (
                 <span
                   key={i}
                   ref={(el) => {
                     dotRefs.current[i] = el
                   }}
-                  style={{ display: "inline-block", marginLeft: i ? "0.02em" : "0" }}
+                  style={{ display: "inline-block", marginLeft: i ? "0.02em" : "0.04em" }}
                 >
                   .
                 </span>

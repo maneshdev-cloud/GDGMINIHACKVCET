@@ -286,7 +286,7 @@ _OOV_TOPIC_TOKENS = {
 
 DOCTOR_ALIASES: dict[str, tuple[str, ...]] = {
     "DOC-MEHTA": (
-        "mehta", "ananya", "physician", "general", "gp", "consult", "consultation",
+        "mehta", "ananya", "physician", "general", "gp", "md", "routine", "consult", "consultation",
         "checkup", "bukhar", "fever", "cough", "cold", "sardi", "khansi",
     ),
     "DOC-SHARMA": (
@@ -294,7 +294,7 @@ DOCTOR_ALIASES: dict[str, tuple[str, ...]] = {
         "daant", "dant", "safai", "scaling",
     ),
     "DOC-NAIR": (
-        "nair", "priya", "blood", "panel", "diagnostic", "diagnostics", "pathology",
+        "nair", "priya", "kapoor", "specialist", "blood", "panel", "diagnostic", "diagnostics", "pathology",
         "lab", "khoon", "jaanch", "test", "cbc", "lipid", "sugar", "fasting",
     ),
 }
