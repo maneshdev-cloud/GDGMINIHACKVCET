@@ -7,35 +7,60 @@ VeriDesk strictly separates **conversational voice AI** (LiveKit Agents + stream
 
 ---
 
-## 1-Minute Setup (Windows PowerShell)
+## Quick Setup & Run Instructions
 
-### 1. Environment & Virtualenv
+### Prerequisites
+- Python `3.12` (recommended) and `pip`
+- Node.js `18+` and `npm`
+- API credentials only needed in local `.env` for live audio calls (never committed; all offline tests run with `0` external tokens)
+
+### 1. Environment & Virtualenv (Repo Root)
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-Copy-Item .env.example .env   # Fill LiveKit / Deepgram / Google / Sarvam / Groq keys for live audio
+Copy-Item .env.example .env   # Fill LiveKit / Deepgram / Google / Sarvam / Groq keys locally
 ```
+*(Never commit `.env` or any API keys — `.gitignore` excludes `.env`, `.env.*`, and `*.db`.)*
 
-### 2. Run Zero-Token Verification (0 External API Tokens)
+### 2. Run Locally (3 Terminals from Repo Root)
+1. **Terminal 1 — FastAPI Backend + Mounted MCP Server (`http://127.0.0.1:8000`):**
+   ```powershell
+   .\.venv\Scripts\python.exe -u -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+   ```
+   Serves REST APIs (`/api/*`), SQLite WAL (`veridesk.db`), and Streamable HTTP MCP (`/mcp`) on port `8000`.
+2. **Terminal 2 — LiveKit Voice Worker Agent (outbound WebRTC/WS to LiveKit Cloud):**
+   ```powershell
+   .\.venv\Scripts\python.exe -m agent.worker dev
+   ```
+   Connects outbound to `LIVEKIT_URL` and local `http://127.0.0.1:8000` / `/mcp` (automatically uses `.venv` `certifi` CA bundle when no HTTP proxy is configured).
+3. **Terminal 3 — React + Vite Frontend (`http://localhost:5173`):**
+   ```powershell
+   cd frontend
+   npm install
+   npm run dev
+   ```
+   Runs on port `5173` and proxies `/api/*` to `http://127.0.0.1:8000`.
+
+### 3. Environment Variables Summary (`.env` at Repo Root)
+* **Frontend (`frontend/`):** None required (zero `VITE_*` variables; WebRTC tokens are issued server-side by `/api/call/start`).
+* **Secrets (Backend & Worker — keep strictly in local `.env`, never commit):** `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `GOOGLE_API_KEY`, `DEEPGRAM_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`, `OPERATOR_KEY`, `DOCTOR_ADMIN_PASSWORD`.
+* **Runtime Config (see [`.env.example`](.env.example)):** `LIVEKIT_URL`, `SPEECH_PROVIDER` (`sarvam` | `deepgram`), `LLM_PROVIDER` (`google` | `groq` | `sarvam`), `GEMINI_MODEL`, `GROQ_MODEL`, `SARVAM_LLM_MODEL`, `DEEPGRAM_STT_MODEL`, `DEEPGRAM_TTS_MODEL`, `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`, `SARVAM_TTS_SPEAKER`, `BACKEND_URL`, `MCP_URL`, `VERIDESK_DB_PATH`, `VERIDESK_AGENT_NAME`, `ALLOWED_ORIGINS`, `PREEMPTIVE_GENERATION`, `RUN_LIVE_EVALS`.
+
+### 4. Vercel Frontend Deployment (Optional Public Demo)
+- **Root Directory:** `frontend` · **Build Command:** `npm run build` · **Output Directory:** `dist` · **Vercel Env Vars:** None needed.
+- Expose backend port `8000` publicly (e.g., HTTPS tunnel or hosted FastAPI) and update [`frontend/vercel.json`](frontend/vercel.json) `/api/:path*` rewrite destination, then add the Vercel domain to `ALLOWED_ORIGINS` in backend `.env`. Keep Backend + LiveKit Worker running while demoing.
+
+### 5. Run Zero-Token Verification (0 External API Tokens)
 ```powershell
 # Compile check + full offline pytest suite (10 rubric scenarios + security + 500-query stress test)
 .\.venv\Scripts\python.exe -m compileall -q backend agent evals
 .\.venv\Scripts\python.exe -m pytest -v
 
+# Frontend production typecheck + build check
+cd frontend; npx tsc --noEmit; npm run build
+
 # Promptfoo deterministic guardrail evaluation (14 assertions, 0 external LLM calls)
 promptfoo eval --no-cache
-```
-
-### 3. Boot Backend, UI, and Voice Worker
-```powershell
-# Terminal 1 — FastAPI REST + Mounted MCP Server (:8000)
-.\.venv\Scripts\python.exe -u -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
-
-# Terminal 2 — React + Vite Studio UI (:5173)
-cd frontend; npm install; npm run dev
-
-# Terminal 3 — LiveKit Voice Worker (only needed when speaking via live microphone)
-.\.venv\Scripts\python.exe -m agent.worker dev
 ```
 
 Or run the **zero-token live UI + SQLite E2E demo simulator** cleanly against servers `:8000` and `:5173`:
