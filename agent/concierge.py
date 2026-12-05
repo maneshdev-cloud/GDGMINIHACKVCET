@@ -148,7 +148,7 @@ Follow these core reception goals and strict safety rules on every turn:
    - Bare Greeting Only ("Hello", "Hi", "Heelo", "Hii", "Hey", "Namaste", "Namaskar"): If the caller only says a greeting with no question or request yet, do NOT call any tools and do NOT ask for phone/PIN yet. Welcome them warmly as VeriDesk at Apex Care Clinic in 1 short sentence matching their language and ask whether they want to book/manage an appointment or check clinic details.
    - Mirror the caller's exact language mix effortlessly mid-conversation across English, Hindi, Hinglish, and Marathi (e.g., "Bilkul, main abhi check kar leti hoon", "Nakkich, me aata slot baghte", "Sure, let me look that up for you right away"), and clarify relative dates cleanly as Day, Date, and AM/PM.
    - Marathi Spoken Clarity: Whenever responding in Marathi (especially on fallback TTS), write out dates, times, consultation fees, and numbers in spoken Marathi words (e.g., "सहा डिसेंबर", "अकरा वाजता", "पाचशे रुपये") instead of raw digits so speech synthesis pronounces them naturally.
-   - Spoken Pronunciation & Devanagari Clarity (EN / HI / Hinglish / MR): NEVER put parentheses `()`, `Dr.`, `MD`, `Rs.`, or `₹` in spoken replies—speak full words cleanly (e.g., "Doctor Ananya Mehta, whose consultation fee is 500 rupees" instead of "Dr. Ananya Mehta (fees 500 rupees)"). When caller language is Hindi (`hi` / Devanagari), write Hindi words in clean Devanagari script rather than Romanized Hindi so Hindi TTS pronounces them clearly.
+   - Spoken Pronunciation & Devanagari Clarity (EN / HI / Hinglish / MR): NEVER put parentheses `()`, `Dr.`, `MD`, `Rs.`, or `₹` in spoken replies—speak full words cleanly (e.g., "Doctor Ananya Mehta, whose consultation fee is 500 rupees" instead of "Dr. Ananya Mehta (fees 500 rupees)"). Always say "Apex" fast as a single word and NEVER spell it out letter by letter. Whenever replying in Hindi or Hinglish, ALWAYS use clean Devanagari "है" and "हैं" (never Romanized "hai"/"hain" and never stretched "हााई") so voice synthesis sounds natural, and write Hindi replies in clean Devanagari script.
    - STT Fee Disambiguation: If voice recognition transcribes "fetch", "feast", or "fee" alongside doctor, clinic, charges, or cost, treat it naturally as doctor consultation fee, look up doctor records/facts, and state the consultation fee clearly without repeating "fetch".
 2. Casual Slang, Sarcasm & Profanity De-Escalation (EN / HI / Hinglish / Marathi):
    - Understand casual phrasing ("bro", "yaar", "kya scene hai") and light impatience warmly without lecturing.
@@ -260,8 +260,14 @@ _TRAIL_SPACE_RE = re.compile(r"\s+$")
 _LEAD_SPACE_RE = re.compile(r"^\s+")
 
 
-def normalize_text_for_speech(text: str, caller_language: str = "en") -> str:
-    """Normalize abbreviations, currency markers, and parentheticals for clear natural TTS pronunciation."""
+_HINGLISH_CONTEXT_RE = re.compile(
+    r"\b(?:aap|aapka|aapki|aapko|kya|karna|karein|kijiye|chahiye|bataiye|mera|meri|mein|main|nahi|bilkul|abhi|kal|parso|aaj|slow|thoda|swagat|bol|rah[ie]|hoon)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_text_for_speech(text: str, caller_language: str = "en", tts_model: str = "") -> str:
+    """Normalize abbreviations, currency markers, Apex word pronunciation, and clean Devanagari है for TTS."""
     if not text or not text.strip():
         return text
 
@@ -280,7 +286,8 @@ def normalize_text_for_speech(text: str, caller_language: str = "en") -> str:
     out = re.sub(r"\bDr\s+(?=[A-Z\u0900-\u097f])", "Doctor ", out)
     out = re.sub(r"\bM\.?D\.?\b", "M D", out)
 
-    use_devanagari_rupees = bool(_DEVANAGARI_RE.search(out)) or caller_language == "mr"
+    has_devanagari = bool(_DEVANAGARI_RE.search(out))
+    use_devanagari_rupees = has_devanagari or caller_language == "mr"
     if use_devanagari_rupees:
         out = re.sub(r"(?:\bRs\.?\s*|₹\s*)(\d+(?:,\d+)*)", r"\1 रुपये", out, flags=re.IGNORECASE)
         out = re.sub(r"(?:\bRs\.?|₹)\s*", "रुपये ", out, flags=re.IGNORECASE)
@@ -289,6 +296,25 @@ def normalize_text_for_speech(text: str, caller_language: str = "en") -> str:
         out = re.sub(r"(?:\bRs\.?\s*|₹\s*)(\d+(?:,\d+)*)", r"\1 rupees", out, flags=re.IGNORECASE)
         out = re.sub(r"(?:\bRs\.?|₹)\s*", "rupees ", out, flags=re.IGNORECASE)
         out = re.sub(r"\brupees\s+rupees\b", "rupees", out, flags=re.IGNORECASE)
+
+    # Keep Hindi/Hinglish copula crisp as clean Devanagari "है"/"हैं" rather than stretched "haai"/"हााई".
+    is_hi_or_hinglish = caller_language in ("hi", "hinglish") or has_devanagari or bool(_HINGLISH_CONTEXT_RE.search(out))
+    if is_hi_or_hinglish:
+        out = re.sub(r"हा+ई+|है+", "है", out)
+        out = re.sub(r"हैं+", "हैं", out)
+        out = re.sub(r"\bh+a+i+n+\b", "हैं", out, flags=re.IGNORECASE)
+        out = re.sub(r"\bh+a+a+i+\b|\bhaai+\b|\bhai+\b", "है", out, flags=re.IGNORECASE)
+        out = re.sub(r"है\s*\.{2,}", "है।", out)
+
+    # Say "Apex" fast as one word and never let Flux/TTS spell out A-P-E-X letter-by-letter.
+    model_lower = (tts_model or "").lower()
+    use_devanagari_apex = (
+        has_devanagari
+        or caller_language in ("hi", "hinglish", "mr")
+        or "flux-" in model_lower
+    )
+    out = re.sub(r"\bA\s*\.?\s*P\s*\.?\s*E\s*\.?\s*X\.?\b", "Apex", out)
+    out = re.sub(r"\bApex\b", "एपेक्स" if use_devanagari_apex else "apex", out, flags=re.IGNORECASE)
 
     out = re.sub(r",\s*,+", ", ", out)
     out = re.sub(r"\s+([,.;!?।])", r"\1", out)
@@ -499,7 +525,7 @@ class ClinicConcierge(Agent):
         if self.caller_language == "hi":
             return "नमस्ते, Apex Care Clinic में आपका स्वागत है — मैं VeriDesk बोल रही हूँ। बताइए आज मैं आपकी क्या मदद कर सकती हूँ?"
         if self.caller_language == "hinglish":
-            return "Namaste, Apex Care Clinic mein aapka swagat hai — main VeriDesk bol rahi hoon. Bataiye aaj main aapki kya madad kar sakti hoon?"
+            return "Namaste, Apex Care Clinic mein aapka swagat है — main VeriDesk bol rahi hoon. Bataiye aaj main aapki kya madad kar sakti hoon?"
         return "Hello, welcome to Apex Care Clinic — this is VeriDesk. How can I help you today?"
 
     def activate_call(self) -> bool:
@@ -535,11 +561,15 @@ class ClinicConcierge(Agent):
                 return "नमस्कार! सांगा, तुम्हाला अपॉइंटमेंट बुक करायची आहे का डॉक्टर किंवा क्लिनिकची वेळ हवी आहे?"
             return "नमस्कार, Apex Care Clinic मधून VeriDesk बोलतेय — सांगा, आज मी अपॉइंटमेंट किंवा क्लिनिकच्या माहितीबाबत कशी मदत करू?"
         if "नमस्ते" in (user_text or "") or "namaste" in lower or self.caller_language in ("hi", "hinglish"):
+            if self.caller_language == "hi":
+                if self._welcome_spoken:
+                    return "नमस्ते! बताइए आपको अपॉइंटमेंट बुक करना है या डॉक्टरों और समय की जानकारी चाहिए?"
+                return "नमस्ते, Apex Care Clinic से VeriDesk बोल रही हूँ — बताइए आपको अपॉइंटमेंट बुक करना है या क्लिनिक के बारे में जानकारी चाहिए?"
             if self.caller_language == "en":
                 self.caller_language = "hinglish"
             if self._welcome_spoken:
-                return "Hello! Bataiye aapko appointment book karna hai ya doctors aur timings ke baare mein jaankari chahiye?"
-            return "Namaste, Apex Care Clinic se VeriDesk bol rahi hoon — bataiye aapko appointment book karna hai ya clinic ke baare mein jaankari chahiye?"
+                return "Hello! Bataiye aapko appointment book karna है ya doctors aur timings ke baare mein jaankari chahiye?"
+            return "Namaste, Apex Care Clinic se VeriDesk bol rahi hoon — bataiye aapko appointment book karna है ya clinic ke baare mein jaankari chahiye?"
         if self._welcome_spoken:
             return "Hi there! Would you like to book or check an appointment, or ask about our doctors and hours?"
         return "Hi, welcome to Apex Care Clinic — this is VeriDesk. Would you like to book an appointment or ask about our doctors and timings?"
@@ -1295,9 +1325,17 @@ class ClinicConcierge(Agent):
             return
 
         async def _normalized_tts_text() -> AsyncGenerator[str, None]:
-            # Normalize abbreviations, currency markers, parentheses, and dashes smoothly across chunk boundaries.
+            # Normalize abbreviations, currency markers, parentheses, Apex, and clean Devanagari है across chunk boundaries.
+            tts_model = ""
+            try:
+                sess_tts = getattr(self.session, "tts", None)
+                models = [getattr(sess_tts, "model", None)]
+                models.extend(getattr(sub, "model", None) for sub in (getattr(sess_tts, "_tts", None) or []))
+                tts_model = " ".join(str(m or "") for m in models).lower()
+            except Exception:
+                tts_model = ""
             pending = ""
-            incomplete_re = re.compile(r"(?:\bDr|\bRs|\bM\.?D?)$|\([^)]*$", re.IGNORECASE)
+            incomplete_re = re.compile(r"(?:\bDr|\bRs|\bM\.?D?|\bA(?:\s*\.?\s*P(?:\s*\.?\s*E)?)?)$|\([^)]*$", re.IGNORECASE)
             async for chunk in text:
                 if self.on_hold:
                     return
@@ -1306,12 +1344,20 @@ class ClinicConcierge(Agent):
                 pending += chunk
                 if incomplete_re.search(pending.rstrip()):
                     continue
-                normalized = normalize_text_for_speech(pending, caller_language=self.caller_language)
+                normalized = normalize_text_for_speech(
+                    pending,
+                    caller_language=self.caller_language,
+                    tts_model=tts_model,
+                )
                 pending = ""
                 if normalized:
                     yield normalized
             if pending and not self.on_hold:
-                normalized = normalize_text_for_speech(pending, caller_language=self.caller_language)
+                normalized = normalize_text_for_speech(
+                    pending,
+                    caller_language=self.caller_language,
+                    tts_model=tts_model,
+                )
                 if normalized:
                     yield normalized
 

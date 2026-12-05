@@ -1606,6 +1606,15 @@ def test_deepgram_ttsv2_flux_marathi_routing_stt_hints_and_aura_fallback(monkeyp
     )
     assert normalize_text_for_speech("डॉ. मेहता ₹500", caller_language="hi") == "डॉ. मेहता 500 रुपये"
     assert normalize_text_for_speech("Dr. Rohan Sharma ₹600", caller_language="mr") == "Doctor Rohan Sharma 600 रुपये"
+    assert normalize_text_for_speech("Hello, welcome to A P E X Care Clinic.", tts_model="flux-anjali-hi") == (
+        "Hello, welcome to एपेक्स Care Clinic."
+    )
+    assert normalize_text_for_speech("Welcome to APEX Care Clinic.", caller_language="en") == (
+        "Welcome to apex Care Clinic."
+    )
+    assert normalize_text_for_speech("Aapka swagat hai, हााई, appointment book karna hai", caller_language="hinglish") == (
+        "Aapka swagat है, है, appointment book karna है"
+    )
 
 
 def test_strict_patient_data_isolation_and_appointment_dates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -194,7 +194,7 @@ function mergeTranscriptEntries({
   baseEntries,
   polledEvents,
   typedEntries,
-  preferStreamDedup,
+  preferStreamDedup: _preferStreamDedup,
   ignorePolledAssistantTranscripts = false,
 }: {
   baseEntries: TranscriptEntry[];
@@ -203,38 +203,52 @@ function mergeTranscriptEntries({
   preferStreamDedup: boolean;
   ignorePolledAssistantTranscripts?: boolean;
 }): TranscriptEntry[] {
-  const merged: TranscriptEntry[] = [...baseEntries];
+  const merged: TranscriptEntry[] = [];
   const segIndexByKey = new Map<string, number>();
-  const consumedStreamIndices = new Set<number>();
 
-  merged.forEach((entry, idx) => {
-    if (entry.segmentId) {
-      segIndexByKey.set(`${entry.speaker}:${entry.segmentId}`, idx);
-    }
-  });
-
-  const hasStreamMatch = (speaker: "caller" | "agent", normText: string) => {
+  const findDuplicateEntryIdx = (speaker: "caller" | "agent", normText: string, tsMs: number): number => {
+    if (!normText) return -1;
     for (let i = 0; i < merged.length; i++) {
-      if (consumedStreamIndices.has(i) || merged[i].speaker !== speaker) continue;
-      if (preferStreamDedup && i >= baseEntries.length) continue;
-      const candidateNorm = normalizeTranscriptText(merged[i].text);
-      if (!candidateNorm || !normText) continue;
-      if (
-        candidateNorm === normText ||
-        (candidateNorm.length >= 6 && normText.includes(candidateNorm)) ||
-        (normText.length >= 6 && candidateNorm.includes(normText))
-      ) {
-        consumedStreamIndices.add(i);
-        return true;
+      const candidate = merged[i];
+      if (candidate.speaker !== speaker) continue;
+      const candidateNorm = normalizeTranscriptText(candidate.text);
+      if (!candidateNorm) continue;
+      const exactSame = candidateNorm === normText;
+      const nearInTime = Math.abs(candidate.timestampMs - tsMs) <= 12000;
+      const substringSameTurn =
+        nearInTime &&
+        ((candidateNorm.length >= 6 && normText.includes(candidateNorm)) ||
+          (normText.length >= 6 && candidateNorm.includes(normText)));
+      if ((exactSame && nearInTime) || substringSameTurn) {
+        return i;
       }
     }
-    return false;
+    return -1;
   };
 
+  for (const entry of baseEntries) {
+    const normText = normalizeTranscriptText(entry.text);
+    const segMapKey = entry.segmentId ? `${entry.speaker}:${entry.segmentId}` : null;
+    const existingById = segMapKey ? segIndexByKey.get(segMapKey) : undefined;
+    const existingIdx =
+      existingById !== undefined ? existingById : findDuplicateEntryIdx(entry.speaker, normText, entry.timestampMs);
+    if (existingIdx !== undefined && existingIdx >= 0) {
+      const prev = merged[existingIdx];
+      merged[existingIdx] = {
+        ...prev,
+        text: entry.text.length >= prev.text.length || entry.isFinal ? entry.text : prev.text,
+        isFinal: prev.isFinal || entry.isFinal,
+      };
+      if (segMapKey) segIndexByKey.set(segMapKey, existingIdx);
+      continue;
+    }
+    merged.push(entry);
+    if (segMapKey) {
+      segIndexByKey.set(segMapKey, merged.length - 1);
+    }
+  }
+
   const matchedCallerNorms: string[] = [];
-  const seenUnkeyedNorms = new Set(
-    preferStreamDedup ? [] : merged.map((m) => `${m.speaker}:${normalizeTranscriptText(m.text)}`),
-  );
 
   for (const ev of polledEvents) {
     if (ev.event_type !== "transcript") continue;
@@ -256,62 +270,33 @@ function mergeTranscriptEntries({
       matchedCallerNorms.push(normText);
     }
 
-    if (segId) {
-      const segMapKey = `${speaker}:${segId}`;
-      const existingIdx = segIndexByKey.get(segMapKey);
-      if (existingIdx !== undefined) {
-        const prev = merged[existingIdx];
-        if (prev.isFinal && !isFinal) {
-          continue;
-        }
-        const nextText = !isFinal && prev.text.length > text.length ? prev.text : text;
-        merged[existingIdx] = {
-          ...prev,
-          text: nextText,
-          isFinal: prev.isFinal || isFinal,
-          language,
-        };
-        if (isFinal) {
-          seenUnkeyedNorms.add(`${speaker}:${normalizeTranscriptText(nextText)}`);
-        }
+    const segMapKey = segId ? `${speaker}:${segId}` : null;
+    const existingById = segMapKey ? segIndexByKey.get(segMapKey) : undefined;
+    const existingIdx = existingById !== undefined ? existingById : findDuplicateEntryIdx(speaker, normText, ts);
+
+    if (existingIdx !== undefined && existingIdx >= 0) {
+      const prev = merged[existingIdx];
+      if (prev.isFinal && !isFinal) {
+        if (segMapKey) segIndexByKey.set(segMapKey, existingIdx);
         continue;
       }
-
-      if (preferStreamDedup && isFinal && hasStreamMatch(speaker, normText)) {
-        continue;
-      }
-
-      merged.push({
-        key: `seg-${speaker}-${segId}`,
-        segmentId: segId,
-        speaker,
-        text,
-        timestampMs: ts,
-        timeLabel: ev.ts_iso?.slice(11, 19) || formatTimeLabel(ts),
-        isFinal,
+      const nextText = !isFinal && prev.text.length > text.length ? prev.text : text.length >= prev.text.length || isFinal ? text : prev.text;
+      merged[existingIdx] = {
+        ...prev,
+        text: nextText,
+        isFinal: prev.isFinal || isFinal,
         language,
-      });
-      segIndexByKey.set(segMapKey, merged.length - 1);
-      if (isFinal) {
-        seenUnkeyedNorms.add(`${speaker}:${normText}`);
+      };
+      if (segMapKey) {
+        segIndexByKey.set(segMapKey, existingIdx);
       }
       continue;
     }
 
-    if (preferStreamDedup) {
-      if (hasStreamMatch(speaker, normText)) {
-        continue;
-      }
-    } else {
-      const normKey = `${speaker}:${normText}`;
-      if (seenUnkeyedNorms.has(normKey)) {
-        continue;
-      }
-      seenUnkeyedNorms.add(normKey);
-    }
-
+    const entryKey = segId ? `seg-${speaker}-${segId}` : `ev-${ev.id}-${ev.turn_id}-${speaker}`;
     merged.push({
-      key: `ev-${ev.id}-${ev.turn_id}-${speaker}`,
+      key: entryKey,
+      segmentId: segId ?? undefined,
       speaker,
       text,
       timestampMs: ts,
@@ -319,6 +304,9 @@ function mergeTranscriptEntries({
       isFinal,
       language,
     });
+    if (segMapKey) {
+      segIndexByKey.set(segMapKey, merged.length - 1);
+    }
   }
 
   const unusedCallerNorms = [...matchedCallerNorms];
@@ -329,9 +317,9 @@ function mergeTranscriptEntries({
       unusedCallerNorms.splice(matchIdx, 1);
       continue;
     }
-    const normKey = `caller:${normTyped}`;
-    if (!preferStreamDedup && seenUnkeyedNorms.has(normKey)) continue;
-    seenUnkeyedNorms.add(normKey);
+    if (findDuplicateEntryIdx("caller", normTyped, typed.timestampMs) !== -1) {
+      continue;
+    }
     merged.push({
       key: typed.key,
       speaker: "caller",

@@ -518,10 +518,12 @@ async def entrypoint(ctx: JobContext) -> None:
 
     active_stt_seg_id: str | None = None
     last_final_stt_seg_id: str | None = None
+    last_final_stt_norm: str = ""
+    last_final_stt_at: float = 0.0
 
     @session.on("user_input_transcribed")
     def _on_user_transcribed(ev: Any) -> None:
-        nonlocal active_stt_seg_id, last_final_stt_seg_id
+        nonlocal active_stt_seg_id, last_final_stt_seg_id, last_final_stt_norm, last_final_stt_at
         text = str(getattr(ev, "transcript", "") or "").strip()
         if not text:
             return
@@ -556,11 +558,13 @@ async def entrypoint(ctx: JobContext) -> None:
         )
         if is_final:
             last_final_stt_seg_id = seg_id
+            last_final_stt_norm = " ".join(text.lower().split())
+            last_final_stt_at = time.monotonic()
             active_stt_seg_id = None
 
     @session.on("conversation_item_added")
     def _on_item(ev: Any) -> None:
-        nonlocal last_final_stt_seg_id
+        nonlocal last_final_stt_seg_id, last_final_stt_norm
         item = getattr(ev, "item", None)
         if item is not None and hasattr(item, "role") and hasattr(item, "text_content"):
             text = item.text_content or ""
@@ -572,19 +576,28 @@ async def entrypoint(ctx: JobContext) -> None:
                         agent.caller_language = item_lang
                         emit_telemetry("language_detected", {"language": item_lang, "source": "nlu"}, agent.turn_id)
                         apply_tts_language_routing(tts_inst, speech_provider, item_lang)
-                    seg_id = str(seg_id or last_final_stt_seg_id or f"usr-{agent.turn_id}-{int(time.time() * 1000)}")
-                    last_final_stt_seg_id = None
-                    emit_telemetry(
-                        "transcript",
-                        {
-                            "role": "user",
-                            "text": text,
-                            "language": item_lang,
-                            "segment_id": seg_id,
-                            "final": True,
-                        },
-                        agent.turn_id,
+                    norm_item = " ".join(text.lower().split())
+                    already_emitted_stt = bool(
+                        last_final_stt_seg_id
+                        and norm_item
+                        and norm_item == last_final_stt_norm
+                        and (time.monotonic() - last_final_stt_at) < 12.0
                     )
+                    seg_id = str(last_final_stt_seg_id or seg_id or f"usr-{agent.turn_id}-{int(time.time() * 1000)}")
+                    last_final_stt_seg_id = None
+                    last_final_stt_norm = ""
+                    if not already_emitted_stt:
+                        emit_telemetry(
+                            "transcript",
+                            {
+                                "role": "user",
+                                "text": text,
+                                "language": item_lang,
+                                "segment_id": seg_id,
+                                "final": True,
+                            },
+                            agent.turn_id,
+                        )
                 else:
                     item_lang = detect_language(text) if any("\u0900" <= ch <= "\u097f" for ch in text) else agent.caller_language
                     seg_id = str(seg_id or f"ast-{agent.turn_id}-{int(time.time() * 1000)}")
