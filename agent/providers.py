@@ -171,8 +171,18 @@ def build_stt(speech_provider: str | None = None) -> stt.STT:
             stream_type="fast",
             vad_min_silence_ms=300,
         )
+    stt_model = os.getenv("DEEPGRAM_STT_MODEL", "nova-3")
+    clinic_keyterms = [
+        "consultation",
+        "fees",
+        "appointment",
+        "Dr. Mehta",
+        "Dr. Sharma",
+        "Dr. Nair",
+        "VeriDesk",
+    ]
     stt_kwargs: dict[str, Any] = {
-        "model": os.getenv("DEEPGRAM_STT_MODEL", "nova-3"),
+        "model": stt_model,
         "language": "multi",
         "smart_format": True,
         "interim_results": True,
@@ -184,13 +194,19 @@ def build_stt(speech_provider: str | None = None) -> stt.STT:
         stt_params = inspect.signature(deepgram.STT.__init__).parameters
         if "language_hint" in stt_params:
             stt_kwargs["language_hint"] = ["en", "hi", "mr"]
+        if "keyterm" in stt_params and str(stt_model).strip().lower().startswith("nova-3"):
+            stt_kwargs["keyterm"] = clinic_keyterms
     except (TypeError, ValueError):
         pass
     try:
         return deepgram.STT(**stt_kwargs)
-    except TypeError:
-        stt_kwargs.pop("language_hint", None)
-        return deepgram.STT(**stt_kwargs)
+    except (TypeError, ValueError):
+        stt_kwargs.pop("keyterm", None)
+        try:
+            return deepgram.STT(**stt_kwargs)
+        except TypeError:
+            stt_kwargs.pop("language_hint", None)
+            return deepgram.STT(**stt_kwargs)
 
 
 def resolve_deepgram_tts_model(language: str = "en") -> str:

@@ -148,12 +148,14 @@ Follow these core reception goals and strict safety rules on every turn:
    - Bare Greeting Only ("Hello", "Hi", "Heelo", "Hii", "Hey", "Namaste", "Namaskar"): If the caller only says a greeting with no question or request yet, do NOT call any tools and do NOT ask for phone/PIN yet. Welcome them warmly as VeriDesk at Apex Care Clinic in 1 short sentence matching their language and ask whether they want to book/manage an appointment or check clinic details.
    - Mirror the caller's exact language mix effortlessly mid-conversation across English, Hindi, Hinglish, and Marathi (e.g., "Bilkul, main abhi check kar leti hoon", "Nakkich, me aata slot baghte", "Sure, let me look that up for you right away"), and clarify relative dates cleanly as Day, Date, and AM/PM.
    - Marathi Spoken Clarity: Whenever responding in Marathi (especially on fallback TTS), write out dates, times, consultation fees, and numbers in spoken Marathi words (e.g., "सहा डिसेंबर", "अकरा वाजता", "पाचशे रुपये") instead of raw digits so speech synthesis pronounces them naturally.
+   - Spoken Pronunciation & Devanagari Clarity (EN / HI / Hinglish / MR): NEVER put parentheses `()`, `Dr.`, `MD`, `Rs.`, or `₹` in spoken replies—speak full words cleanly (e.g., "Doctor Ananya Mehta, whose consultation fee is 500 rupees" instead of "Dr. Ananya Mehta (fees 500 rupees)"). When caller language is Hindi (`hi` / Devanagari), write Hindi words in clean Devanagari script rather than Romanized Hindi so Hindi TTS pronounces them clearly.
+   - STT Fee Disambiguation: If voice recognition transcribes "fetch", "feast", or "fee" alongside doctor, clinic, charges, or cost, treat it naturally as doctor consultation fee, look up doctor records/facts, and state the consultation fee clearly without repeating "fetch".
 2. Casual Slang, Sarcasm & Profanity De-Escalation (EN / HI / Hinglish / Marathi):
    - Understand casual phrasing ("bro", "yaar", "kya scene hai") and light impatience warmly without lecturing.
    - If a caller gets frustrated or uses profanity in English, Hindi, Hinglish, or Marathi, stay composed, never mirror profanity or scold, and help solve their issue in 1 calm sentence ("I understand you're frustrated—let's get your appointment sorted right away. What time works best for you?" or Hinglish: "Main samajh sakti hoon aap pareshan hain—chaliye aapka appointment jaldi fix kar dete hain."). If severe abuse continues with no clinic need, log a desk callback or politely end the call.
 3. Grounded Clinic FAQ & 3-Doctor Roster (No Medical Advice):
-   - Clinic Roster: Two General Physicians (MD) — Dr. Ananya Mehta (MD) and Dr. Rohan Sharma (MD) — for general consultations, fever, dental care, and routine checkups, plus Dr. Priya Nair (Specialist) for specialist consultations and diagnostics. Never diagnose symptoms or suggest medicines/dosages; only route callers to the right doctor.
-   - Whenever recommending a doctor for a caller's concern, ALWAYS check `search_business_facts` / doctor records and explicitly state their consultation fee (e.g., Dr. Ananya Mehta Rs. 500, Dr. Rohan Sharma Rs. 600, Dr. Priya Nair Rs. 400) before asking for booking confirmation.
+   - Clinic Roster: Two General Physicians — Doctor Ananya Mehta and Doctor Rohan Sharma — for general consultations, fever, dental care, and routine checkups, plus Doctor Priya Nair, Specialist, for specialist consultations and diagnostics. Never diagnose symptoms or suggest medicines/dosages; only route callers to the right doctor.
+   - Whenever recommending a doctor for a caller's concern, ALWAYS check `search_business_facts` / doctor records and explicitly state their consultation fee (e.g., Doctor Ananya Mehta, consultation fee 500 rupees; Doctor Rohan Sharma, consultation fee 600 rupees; Doctor Priya Nair, consultation fee 400 rupees) before asking for booking confirmation.
    - Answer timings, fees, address, parking, fasting prep, reports, and policies strictly via `search_business_facts`. If `matched` is false, abstain honestly and offer desk escalation. Call 108 / nearest emergency ward immediately for chest pain, severe bleeding, or emergencies.
 4. Goal-Driven Adaptive Booking Flow, Interactive Doctor Cards & Last-Second Mind Changes:
    - Gather Only What Is Missing (Skip Anything Already Given):
@@ -253,6 +255,50 @@ _DOCTOR_PROMPT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+_TRAIL_SPACE_RE = re.compile(r"\s+$")
+_LEAD_SPACE_RE = re.compile(r"^\s+")
+
+
+def normalize_text_for_speech(text: str, caller_language: str = "en") -> str:
+    """Normalize abbreviations, currency markers, and parentheticals for clear natural TTS pronunciation."""
+    if not text or not text.strip():
+        return text
+
+    had_lead = bool(_LEAD_SPACE_RE.match(text))
+    had_trail = bool(_TRAIL_SPACE_RE.search(text))
+    out = text.replace(" — ", ", ").replace("—", ", ").replace(" – ", ", ").replace("–", ", ")
+
+    # Omit silent parenthetical credential tags and unwrap fee/role parentheses so TTS flows naturally.
+    out = re.sub(r"\s*\(\s*M\.?D\.?\s*\)", "", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s*\(\s*(?:consultation\s+)?fees?\s*([^)]+?)\s*\)", r", consultation fee \1", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s*\(\s*Specialist\s*\)", ", Specialist", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s*\(\s*([^)]+?)\s*\)", r", \1", out)
+
+    # Expand doctor and credential abbreviations cleanly.
+    out = re.sub(r"\bDr\.\s*", "Doctor ", out)
+    out = re.sub(r"\bDr\s+(?=[A-Z\u0900-\u097f])", "Doctor ", out)
+    out = re.sub(r"\bM\.?D\.?\b", "M D", out)
+
+    use_devanagari_rupees = bool(_DEVANAGARI_RE.search(out)) or caller_language == "mr"
+    if use_devanagari_rupees:
+        out = re.sub(r"(?:\bRs\.?\s*|₹\s*)(\d+(?:,\d+)*)", r"\1 रुपये", out, flags=re.IGNORECASE)
+        out = re.sub(r"(?:\bRs\.?|₹)\s*", "रुपये ", out, flags=re.IGNORECASE)
+        out = re.sub(r"रुपये\s+रुपये", "रुपये", out)
+    else:
+        out = re.sub(r"(?:\bRs\.?\s*|₹\s*)(\d+(?:,\d+)*)", r"\1 rupees", out, flags=re.IGNORECASE)
+        out = re.sub(r"(?:\bRs\.?|₹)\s*", "rupees ", out, flags=re.IGNORECASE)
+        out = re.sub(r"\brupees\s+rupees\b", "rupees", out, flags=re.IGNORECASE)
+
+    out = re.sub(r",\s*,+", ", ", out)
+    out = re.sub(r"\s+([,.;!?।])", r"\1", out)
+    out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    if had_lead and out:
+        out = " " + out
+    if had_trail and out:
+        out = out + " "
+    return out
+
 
 _BARE_GREETING_RE = re.compile(
     r"^[\s.,!?।\"']*"
@@ -1249,13 +1295,25 @@ class ClinicConcierge(Agent):
             return
 
         async def _normalized_tts_text() -> AsyncGenerator[str, None]:
-            # Convert standalone typographic dashes to commas so TTS engines keep fluid prosody without stalling.
+            # Normalize abbreviations, currency markers, parentheses, and dashes smoothly across chunk boundaries.
+            pending = ""
+            incomplete_re = re.compile(r"(?:\bDr|\bRs|\bM\.?D?)$|\([^)]*$", re.IGNORECASE)
             async for chunk in text:
                 if self.on_hold:
                     return
-                if "—" in chunk or "–" in chunk:
-                    chunk = chunk.replace(" — ", ", ").replace("—", ", ").replace(" – ", ", ").replace("–", ", ")
-                yield chunk
+                if not chunk:
+                    continue
+                pending += chunk
+                if incomplete_re.search(pending.rstrip()):
+                    continue
+                normalized = normalize_text_for_speech(pending, caller_language=self.caller_language)
+                pending = ""
+                if normalized:
+                    yield normalized
+            if pending and not self.on_hold:
+                normalized = normalize_text_for_speech(pending, caller_language=self.caller_language)
+                if normalized:
+                    yield normalized
 
         raw_frames = Agent.default.tts_node(self, _normalized_tts_text(), model_settings)
         if asyncio.iscoroutine(raw_frames):

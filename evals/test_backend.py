@@ -1579,6 +1579,8 @@ def test_deepgram_ttsv2_flux_marathi_routing_stt_hints_and_aura_fallback(monkeyp
     stt_inst = build_stt("deepgram")
     assert stt_inst._opts.language == "multi"
     assert getattr(stt_inst._opts, "language_hint", None) == ["en", "hi", "mr"]
+    dg_keyterms = getattr(stt_inst._opts, "keyterm", []) or []
+    assert {"consultation", "fees", "appointment", "VeriDesk"}.issubset(set(dg_keyterms))
 
     # Graceful fallback to aura-2 when TTSv2 raises
     def _boom(*_a, **_kw):
@@ -1589,10 +1591,21 @@ def test_deepgram_ttsv2_flux_marathi_routing_stt_hints_and_aura_fallback(monkeyp
     assert type(fallback_tts).__name__ == "TTS"
     assert fallback_tts.model == "aura-2-andromeda-en"
 
-    # Concierge Marathi spoken numbers/dates prompt rule
+    # Concierge Marathi spoken numbers/dates prompt rule + Devanagari Hindi + STT disambiguation + speech normalization
+    from agent.concierge import normalize_text_for_speech
+
     agent = ClinicConcierge(tools=[])
     assert "Marathi Spoken Clarity" in agent.instructions
     assert "पाचशे रुपये" in agent.instructions
+    assert "consultation fee is 500 rupees" in agent.instructions
+    assert "Devanagari" in agent.instructions
+    assert "fetch" in agent.instructions
+
+    assert normalize_text_for_speech("Dr. Ananya Mehta (MD) (fees Rs. 500) — ya Dr. Priya Nair (Specialist)") == (
+        "Doctor Ananya Mehta, consultation fee 500 rupees, ya Doctor Priya Nair, Specialist"
+    )
+    assert normalize_text_for_speech("डॉ. मेहता ₹500", caller_language="hi") == "डॉ. मेहता 500 रुपये"
+    assert normalize_text_for_speech("Dr. Rohan Sharma ₹600", caller_language="mr") == "Doctor Rohan Sharma 600 रुपये"
 
 
 def test_strict_patient_data_isolation_and_appointment_dates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
