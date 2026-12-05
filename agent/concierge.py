@@ -11,16 +11,132 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
 from typing import Any
 
-from livekit.agents import Agent, llm
+from livekit import rtc
+from livekit.agents import Agent, llm, tokenize, utils
 from livekit.agents.llm import ChatChunk, ChatContext, ChatMessage, ChoiceDelta
+from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT, USERDATA_TTS_STARTED_TIME
 from livekit.agents.voice.agent import ModelSettings
 
 from backend.nlu import detect_language
-from agent.fallbacks import SAFE_MODE_CALLBACK_SPEECH, ProviderCircuitBreaker
+from agent.fallbacks import (
+    SAFE_MODE_CALLBACK_SPEECH,
+    ProviderCircuitBreaker,
+    get_safe_mode_callback_speech,
+)
 
 IDLE_NUDGE_FIRST_SECONDS = 15.0
 IDLE_NUDGE_SECOND_SECONDS = 15.0
-CONNECT_GREETING_DELAY_SECONDS = 1.2
+CONNECT_GREETING_DELAY_SECONDS = 0.2
+TTS_PREBUFFER_MS = 280.0
+TTS_FRAME_MS = 50
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+# Match Devanagari spoken syllable units (optional conjuncts + core letter + matras/modifiers)
+_DEVANAGARI_SYLLABLE_RE = re.compile(
+    r"(?:[\u0915-\u0939\u0958-\u095f]\u094d)*"
+    r"[\u0904-\u0939\u0958-\u0961]"
+    r"(?:[\u093a-\u094c\u094e\u094f\u0951-\u0957\u0962\u0963\u0900-\u0903\u093c\u094d]*)"
+)
+_CLAUSE_FLUSH_RE = re.compile(r"(?<=[,;—:])\s+")
+_ORIGINAL_HYPHENATE_WORD = tokenize.basic.hyphenate_word
+
+
+def multilingual_hyphenate_word(word: str) -> list[str]:
+    """Estimate spoken syllables accurately across English, Hinglish, Hindi, and Marathi."""
+    if not word:
+        return []
+    if _DEVANAGARI_RE.search(word):
+        syllables = [m.group(0) for m in _DEVANAGARI_SYLLABLE_RE.finditer(word)]
+        return syllables if syllables else [word]
+    return _ORIGINAL_HYPHENATE_WORD(word)
+
+
+async def smooth_tts_frame_stream(
+    frames: AsyncIterable[rtc.AudioFrame],
+    *,
+    prebuffer_ms: float = TTS_PREBUFFER_MS,
+    frame_ms: int = TTS_FRAME_MS,
+    is_held: Callable[[], bool] | None = None,
+) -> AsyncGenerator[rtc.AudioFrame, None]:
+    """Re-chunk TTS audio into uniform PCM frames (default 50ms) and cushion an initial jitter pre-buffer."""
+    bstream: utils.audio.AudioByteStream | None = None
+    cur_rate = 0
+    cur_channels = 0
+    prebuffer: list[rtc.AudioFrame] = []
+    prebuffer_secs = 0.0
+    prebuffer_flushed = False
+    target_prebuffer_secs = max(0.0, float(prebuffer_ms) / 1000.0)
+    last_tts_started_at: Any = None
+    pending_timed_texts: list[Any] = []
+
+    def _attach_meta(out_frame: rtc.AudioFrame) -> rtc.AudioFrame:
+        nonlocal last_tts_started_at, pending_timed_texts
+        if last_tts_started_at is not None:
+            out_frame.userdata[USERDATA_TTS_STARTED_TIME] = last_tts_started_at
+            last_tts_started_at = None
+        if pending_timed_texts:
+            out_frame.userdata[USERDATA_TIMED_TRANSCRIPT] = pending_timed_texts
+            pending_timed_texts = []
+        return out_frame
+
+    async for raw_frame in frames:
+        if is_held is not None and is_held():
+            return
+        if raw_frame.userdata:
+            if USERDATA_TTS_STARTED_TIME in raw_frame.userdata and last_tts_started_at is None:
+                last_tts_started_at = raw_frame.userdata[USERDATA_TTS_STARTED_TIME]
+            timed = raw_frame.userdata.get(USERDATA_TIMED_TRANSCRIPT)
+            if timed:
+                pending_timed_texts.extend(list(timed))
+
+        if (
+            bstream is None
+            or cur_rate != raw_frame.sample_rate
+            or cur_channels != raw_frame.num_channels
+        ):
+            if bstream is not None:
+                for tail_frame in bstream.flush():
+                    attached = _attach_meta(tail_frame)
+                    if not prebuffer_flushed:
+                        prebuffer.append(attached)
+                        prebuffer_secs += attached.duration
+                    else:
+                        yield attached
+            cur_rate = raw_frame.sample_rate
+            cur_channels = raw_frame.num_channels
+            samples_per_ch = max(1, (cur_rate * max(10, int(frame_ms))) // 1000)
+            bstream = utils.audio.AudioByteStream(
+                sample_rate=cur_rate,
+                num_channels=cur_channels,
+                samples_per_channel=samples_per_ch,
+                progressive=False,
+            )
+
+        for chunk_frame in bstream.push(bytes(raw_frame.data)):
+            attached = _attach_meta(chunk_frame)
+            if not prebuffer_flushed:
+                prebuffer.append(attached)
+                prebuffer_secs += attached.duration
+                if prebuffer_secs >= target_prebuffer_secs:
+                    prebuffer_flushed = True
+                    for buffered in prebuffer:
+                        yield buffered
+                    prebuffer.clear()
+            else:
+                yield attached
+
+    if bstream is not None:
+        for tail_frame in bstream.flush():
+            attached = _attach_meta(tail_frame)
+            if not prebuffer_flushed:
+                prebuffer.append(attached)
+            else:
+                yield attached
+
+    if prebuffer and not (is_held is not None and is_held()):
+        for buffered in prebuffer:
+            yield buffered
+        prebuffer.clear()
 
 # Static top-anchored system prompt (byte-identical across turns for lowest TTFT via prefix caching).
 BASE_INSTRUCTIONS = """You are VeriDesk, the warm, emotionally intelligent, human-sounding front-desk voice concierge for Apex Care Clinic in Vasai.
@@ -258,6 +374,7 @@ class ClinicConcierge(Agent):
         wait_until_caller_ready: Callable[[], Any] | None = None,
         greeting_delay_seconds: float = CONNECT_GREETING_DELAY_SECONDS,
         enable_welcome_greeting: bool = True,
+        standby: bool = False,
     ) -> None:
         instructions = BASE_INSTRUCTIONS
         if prompt_addendum.strip():
@@ -272,6 +389,7 @@ class ClinicConcierge(Agent):
         self._wait_until_caller_ready = wait_until_caller_ready
         self.greeting_delay_seconds = max(0.0, float(greeting_delay_seconds))
         self.enable_welcome_greeting = bool(enable_welcome_greeting)
+        self.standby = bool(standby)
 
         # Per-turn verification state (MUST reset on every user turn!)
         self.turn_id: int = 0
@@ -332,9 +450,35 @@ class ClinicConcierge(Agent):
         """Return initial welcome line spoken once caller participant has connected and audio has settled."""
         if self.caller_language == "mr":
             return "नमस्कार, Apex Care Clinic मध्ये आपले स्वागत आहे — मी VeriDesk बोलतेय. आज मी तुमची कशी मदत करू?"
-        if self.caller_language in ("hi", "hinglish"):
+        if self.caller_language == "hi":
+            return "नमस्ते, Apex Care Clinic में आपका स्वागत है — मैं VeriDesk बोल रही हूँ। बताइए आज मैं आपकी क्या मदद कर सकती हूँ?"
+        if self.caller_language == "hinglish":
             return "Namaste, Apex Care Clinic mein aapka swagat hai — main VeriDesk bol rahi hoon. Bataiye aaj main aapki kya madad kar sakti hoon?"
         return "Hello, welcome to Apex Care Clinic — this is VeriDesk. How can I help you today?"
+
+    def activate_call(self) -> bool:
+        """Promote a pre-connected standby agent to active call mode and greet immediately."""
+        was_standby = self.standby
+        self.standby = False
+        self.last_caller_activity_at = time.monotonic()
+        self.idle_nudge_stage = 0
+        self.cancel_pending_welcome()
+        if not self.enable_welcome_greeting or os.getenv("RUN_LIVE_EVALS", "0") == "1":
+            return False
+        if self.on_hold or self.user_is_speaking or self._welcome_spoken or self.turn_id > 0:
+            return False
+        try:
+            sess = self.session
+        except Exception:
+            return False
+        if sess is None:
+            return False
+        greeting = self.welcome_greeting_phrase()
+        self._welcome_spoken = True
+        self._emit("call_activated", {"was_standby": was_standby, "language": self.caller_language})
+        self._emit("welcome_greeting", {"message": greeting, "language": self.caller_language})
+        sess.say(greeting, add_to_chat_ctx=True, allow_interruptions=True)
+        return True
 
     def bare_greeting_reply(self, user_text: str = "") -> str:
         """Return a natural warm reply when the caller only says 'Hello' / 'Hi' / 'Heelo' / 'Hii'."""
@@ -397,15 +541,43 @@ class ClinicConcierge(Agent):
                 if self.on_hold or self._ack_spoken_this_turn or self.slow_fallback_spoken_this_turn:
                     return
                 self._ack_spoken_this_turn = True
-                is_hi = self.caller_language in ("hi", "hinglish")
-                if any("slot" in n for n in tool_names):
-                    phrase = "Ek second, available slots check kar rahi hoon." if is_hi else "One second, checking available slots."
-                elif any("fact" in n for n in tool_names):
-                    phrase = "Ek second, clinic details check kar rahi hoon." if is_hi else "One moment, let me check clinic details."
-                elif any(k in n for n in tool_names for k in ("book", "reschedule", "cancel")):
-                    phrase = "Bas ek second, aapki request process ho rahi hai." if is_hi else "Just a moment while I confirm that for you."
+                lang = self.caller_language
+                if lang == "mr":
+                    if any("slot" in n for n in tool_names):
+                        phrase = "एक सेकंद, उपलब्ध स्लॉट्स पाहते."
+                    elif any("fact" in n for n in tool_names):
+                        phrase = "एक सेकंद, क्लिनिकची माहिती पाहते."
+                    elif any(k in n for n in tool_names for k in ("book", "reschedule", "cancel")):
+                        phrase = "जरा थांबा, तुमची विनंती प्रक्रिया करतेय."
+                    else:
+                        phrase = "एक सेकंद, तपासते."
+                elif lang == "hi":
+                    if any("slot" in n for n in tool_names):
+                        phrase = "एक सेकंड, उपलब्ध स्लॉट देख रही हूँ।"
+                    elif any("fact" in n for n in tool_names):
+                        phrase = "एक सेकंड, क्लिनिक की जानकारी देख रही हूँ।"
+                    elif any(k in n for n in tool_names for k in ("book", "reschedule", "cancel")):
+                        phrase = "बस एक सेकंड, आपकी रिक्वेस्ट प्रोसेस हो रही है।"
+                    else:
+                        phrase = "एक सेकंड, देख रही हूँ।"
+                elif lang == "hinglish":
+                    if any("slot" in n for n in tool_names):
+                        phrase = "Ek second, available slots check kar rahi hoon."
+                    elif any("fact" in n for n in tool_names):
+                        phrase = "Ek second, clinic details check kar rahi hoon."
+                    elif any(k in n for n in tool_names for k in ("book", "reschedule", "cancel")):
+                        phrase = "Bas ek second, aapki request process ho rahi hai."
+                    else:
+                        phrase = "Ek second, check kar rahi hoon."
                 else:
-                    phrase = "Ek second, check kar rahi hoon." if is_hi else "One second, checking that for you."
+                    if any("slot" in n for n in tool_names):
+                        phrase = "Just a sec, checking open slots."
+                    elif any("fact" in n for n in tool_names):
+                        phrase = "One moment, let me check clinic details."
+                    elif any(k in n for n in tool_names for k in ("book", "reschedule", "cancel")):
+                        phrase = "Just a moment while I confirm that for you."
+                    else:
+                        phrase = "Just a sec, checking that for you."
                 sess.say(phrase, add_to_chat_ctx=False, allow_interruptions=True)
             except asyncio.CancelledError:
                 pass
@@ -424,12 +596,15 @@ class ClinicConcierge(Agent):
             return False
         self.slow_fallback_spoken_this_turn = True
         self._cancel_pending_tool_ack()
-        is_hi = self.caller_language in ("hi", "hinglish")
-        phrase = (
-            "System thoda slow hai, ek second..."
-            if is_hi
-            else "The system is taking a moment, let me check..."
-        )
+        lang = self.caller_language
+        if lang == "mr":
+            phrase = "सिस्टिम थोडी स्लो आहे, एक सेकंद..."
+        elif lang == "hi":
+            phrase = "सिस्टम थोड़ा धीमा है, बस एक सेकंड..."
+        elif lang == "hinglish":
+            phrase = "System thoda slow hai, ek second..."
+        else:
+            phrase = "The system is taking a moment, let me check..."
         try:
             sess = self.session
             if sess is not None:
@@ -440,7 +615,11 @@ class ClinicConcierge(Agent):
         return False
 
     def _honest_slow_error_sentence(self) -> str:
-        if self.caller_language in ("hi", "hinglish"):
+        if self.caller_language == "mr":
+            return "माफ करा, सध्या क्लिनिक सिस्टिमकडून प्रतिसाद मिळत नाहीये. कृपया थोड्या वेळाने पुन्हा प्रयत्न करा किंवा डेस्कशी जोडण्यास सांगा."
+        if self.caller_language == "hi":
+            return "माफ़ कीजिए, अभी क्लिनिक सिस्टम से जवाब नहीं मिल रहा है। कृपया थोड़ी देर बाद दोबारा कोशिश करें या डेस्क से जोड़ने को कहें।"
+        if self.caller_language == "hinglish":
             return "Maaf kijiye, abhi clinic system se jawab nahi mil raha hai. Kripya thodi der baad dubara koshish karein ya desk se judne ko kahein."
         return "I'm sorry, the clinic system is not responding right now. Please try again in a moment or ask to connect to the clinic desk."
 
@@ -778,6 +957,8 @@ class ClinicConcierge(Agent):
             return
 
     async def on_enter(self) -> None:
+        if self.standby:
+            return
         if not self.enable_welcome_greeting or os.getenv("RUN_LIVE_EVALS", "0") == "1":
             return
         if self._welcome_spoken or self.turn_id > 0:
@@ -973,6 +1154,20 @@ class ClinicConcierge(Agent):
                                 self.circuit_breaker.record_success(provider_name)
                                 return
                         buffer = parts[-1]
+                    elif len(buffer) >= 115:
+                        clause_parts = _CLAUSE_FLUSH_RE.split(buffer)
+                        if len(clause_parts) > 1 and not re.search(r"\b(?:Dr|Mr|Ms|Mrs|Rs)\.$", clause_parts[0].strip(), re.I):
+                            first_clause = clause_parts[0].strip()
+                            if len(first_clause) >= 52 and not _MUTATION_CLAIM_RE.search(first_clause):
+                                safe_clause, allowed, _ = self.enforce_response_gate(first_clause)
+                                if safe_clause and allowed:
+                                    emitted_text = True
+                                    self.maybe_emit_doctor_cards_for_speech(safe_clause)
+                                    yield ChatChunk(
+                                        id=last_id,
+                                        delta=ChoiceDelta(role="assistant", content=safe_clause + " "),
+                                    )
+                                    buffer = " ".join(clause_parts[1:])
 
                 if buffer.strip() or last_usage is not None:
                     safe_tail, _, _ = self.enforce_response_gate(buffer)
@@ -1021,10 +1216,23 @@ class ClinicConcierge(Agent):
                         pass
 
         # Tier 3 Deterministic Safe-Mode (0 tokens): insert callback ticket & speak pre-built humanized line.
+        safe_lang = self.caller_language
+        latest_user_fallback = next(
+            (
+                item.text_content or ""
+                for item in reversed(chat_ctx.items)
+                if isinstance(item, ChatMessage) and item.role == "user"
+            ),
+            "",
+        )
+        if latest_user_fallback.strip():
+            inferred_lang = detect_language(latest_user_fallback)
+            if inferred_lang != "en" or safe_lang == "en":
+                safe_lang = inferred_lang
         await self._invoke_safe_mode_callback(last_error_msg)
         yield ChatChunk(
             id=last_id,
-            delta=ChoiceDelta(role="assistant", content=SAFE_MODE_CALLBACK_SPEECH),
+            delta=ChoiceDelta(role="assistant", content=get_safe_mode_callback_speech(safe_lang)),
             usage=last_usage,
         )
 
@@ -1033,13 +1241,31 @@ class ClinicConcierge(Agent):
         text: AsyncIterable[str],
         model_settings: ModelSettings,
     ) -> AsyncGenerator[Any, None]:
-        """Suppress outgoing TTS synthesis cleanly whenever caller places the call on hold."""
+        """Smooth 50ms frame delivery with a 280ms jitter pre-buffer and clean hold suppression."""
         if self.on_hold:
             async for _chunk in text:
                 if not self.on_hold:
                     break
             return
-        async for frame in Agent.default.tts_node(self, text, model_settings):
+
+        async def _normalized_tts_text() -> AsyncGenerator[str, None]:
+            # Convert standalone typographic dashes to commas so TTS engines keep fluid prosody without stalling.
+            async for chunk in text:
+                if self.on_hold:
+                    return
+                if "—" in chunk or "–" in chunk:
+                    chunk = chunk.replace(" — ", ", ").replace("—", ", ").replace(" – ", ", ").replace("–", ", ")
+                yield chunk
+
+        raw_frames = Agent.default.tts_node(self, _normalized_tts_text(), model_settings)
+        if asyncio.iscoroutine(raw_frames):
+            raw_frames = await raw_frames
+        if raw_frames is None:
+            return
+        async for frame in smooth_tts_frame_stream(
+            raw_frames,
+            is_held=lambda: self.on_hold,
+        ):
             if self.on_hold:
                 return
             yield frame

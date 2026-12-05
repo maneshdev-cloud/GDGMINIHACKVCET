@@ -1798,6 +1798,156 @@ async def test_delayed_welcome_greeting_and_bare_hello_handling(monkeypatch: pyt
     assert spoken2 == []
 
 
+@pytest.mark.asyncio
+async def test_standby_preconnect_tts_smoothing_sarvam_wav_routing_and_marathi_nlu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify background standby lifecycle, 20ms PCM smoothing, Sarvam WAV/24kHz/language routing, and Marathi sync/NLU."""
+    import importlib
+    from fastapi.testclient import TestClient
+    from livekit import rtc
+    from livekit.agents import tokenize
+    from livekit.agents.types import USERDATA_TTS_STARTED_TIME
+    from livekit.agents.voice.transcription import synchronizer as sync_mod
+    import backend.main as bm
+    from agent.concierge import (
+        TTS_FRAME_MS,
+        TTS_PREBUFFER_MS,
+        ClinicConcierge,
+        multilingual_hyphenate_word,
+        smooth_tts_frame_stream,
+    )
+    from agent.fallbacks import get_safe_mode_callback_speech
+    from agent.providers import (
+        apply_tts_language_routing,
+        build_tts,
+        resolve_sarvam_tts_options,
+    )
+    from agent.worker import install_multilingual_transcript_hyphenator
+    from backend.nlu import parse_caller_query, parse_time_code, resolve_date_target
+
+    # 1. Backend standby session does NOT inflate total_calls or leak into overview until /activate
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "standby_sync_test.db"))
+    monkeypatch.setenv("OPERATOR_KEY", "test-op-standby")
+    importlib.reload(bm)
+    client = TestClient(bm.app)
+    try:
+        st_res = client.post("/api/call/start?standby=true").json()
+        st_tok = st_res["session_token"]
+        st_sec = st_res["call_secret"]
+        assert st_res["standby"] is True
+
+        ov_before = client.get("/api/overview").json()
+        assert ov_before["metrics"]["total_calls"] == 0
+        assert ov_before["active_session_token"] is None
+
+        # Wrong/missing secret cannot activate
+        assert client.post(f"/api/call/{st_tok}/activate").status_code == 401
+        act = client.post(f"/api/call/{st_tok}/activate", headers={"X-Call-Secret": st_sec})
+        assert act.status_code == 200 and act.json()["status"] == "ACTIVE"
+
+        ov_after = client.get("/api/overview").json()
+        assert ov_after["metrics"]["total_calls"] == 1
+    finally:
+        bm.conn.close()
+
+    # 2. Standby ClinicConcierge stays silent on_enter until activate_call() fires immediately
+    spoken_standby: list[str] = []
+
+    class _FakeStandbySession:
+        def say(self, text: str, **_kw):
+            spoken_standby.append(text)
+
+    standby_agent = ClinicConcierge(standby=True, greeting_delay_seconds=0.0)
+    monkeypatch.setattr(ClinicConcierge, "session", property(lambda _self: _FakeStandbySession()))
+    monkeypatch.delenv("RUN_LIVE_EVALS", raising=False)
+    await standby_agent.on_enter()
+    assert spoken_standby == []
+    assert standby_agent.activate_call() is True
+    assert len(spoken_standby) == 1 and "Apex Care Clinic" in spoken_standby[0]
+
+    # 3. Sarvam TTS uses inline WAV @ 24kHz + 320-char chunks + dynamic native voice routing
+    monkeypatch.setenv("SARVAM_API_KEY", "sk-sarvam-test")
+    monkeypatch.setenv("SPEECH_PROVIDER", "sarvam")
+    monkeypatch.setenv("SARVAM_TTS_MODEL", "bulbul:v4-flash")
+    tts_inst = build_tts("sarvam")
+    assert tts_inst._opts.output_audio_codec == "wav"
+    assert tts_inst._opts.speech_sample_rate == 24000
+    assert tts_inst._opts.min_buffer_size == 30
+    assert tts_inst._opts.max_chunk_length == 320
+    assert resolve_sarvam_tts_options("mr") == ("mr-IN", "ishita_mr_conversational")
+    assert resolve_sarvam_tts_options("hi") == ("hi-IN", "simran_hi_conversation")
+    assert resolve_sarvam_tts_options("mr", model="bulbul:v3") == ("mr-IN", "ishita")
+    apply_tts_language_routing(tts_inst, "sarvam", "mr")
+    assert str(tts_inst._opts.target_language_code) == "mr-IN"
+    assert tts_inst._opts.speaker == "ishita_mr_conversational"
+    apply_tts_language_routing(tts_inst, "sarvam", "en")
+    assert str(tts_inst._opts.target_language_code) == "en-IN"
+
+    # 4. 20ms PCM smoother + 120ms pre-buffer normalizes jagged 160ms burst frames cleanly
+    sample_rate = 24000
+    burst_samples = (sample_rate * 160) // 1000  # single 160ms burst chunk
+
+    async def _bursty_frames():
+        f1 = rtc.AudioFrame(
+            data=b"\x01\x00" * burst_samples,
+            sample_rate=sample_rate,
+            num_channels=1,
+            samples_per_channel=burst_samples,
+        )
+        f1.userdata[USERDATA_TTS_STARTED_TIME] = 123.45
+        yield f1
+
+    smoothed = [f async for f in smooth_tts_frame_stream(_bursty_frames(), prebuffer_ms=120.0, frame_ms=20)]
+    assert len(smoothed) == 8  # 160ms split cleanly into 8 x 20ms frames
+    assert all(f.samples_per_channel == 480 for f in smoothed)
+    assert smoothed[0].userdata.get(USERDATA_TTS_STARTED_TIME) == 123.45
+
+    # 5. Devanagari + English syllable hyphenator (no recursion) + native Marathi NLU + 4-lang Safe-Mode lines
+    install_multilingual_transcript_hyphenator()
+    assert len(multilingual_hyphenate_word("अपॉइंटमेंट")) >= 4
+    assert sync_mod.tokenize.basic.hyphenate_word is not multilingual_hyphenate_word
+    assert multilingual_hyphenate_word("appointment") == sync_mod.tokenize.basic.hyphenate_word("appointment")
+    assert sync_mod.TranscriptSynchronizer.__init__.__kwdefaults__["hyphenate_word"] is multilingual_hyphenate_word
+
+    dates = ["2026-12-06T10:00:00+05:30", "2026-12-07T11:00:00+05:30"]
+    assert resolve_date_target("उद्या सकाळी", dates) == "2026-12-06"
+    assert resolve_date_target("परवा संध्याकाळी", dates) == "2026-12-07"
+    assert parse_time_code("संध्याकाळी साडेचार वाजता") == "1630"
+    assert parse_caller_query("हो नक्की बुक करा", dates)["confirmed"] is True
+    assert "डेस्ककडे" in get_safe_mode_callback_speech("mr")
+    assert "डेस्क पर" in get_safe_mode_callback_speech("hi")
+
+    # 6. Voice smoothness & Deepgram TTSv2 sentence tokenization & fast AEC/transcript config
+    assert TTS_FRAME_MS == 50
+    assert TTS_PREBUFFER_MS == 280.0
+
+    async def _burst_200ms():
+        samples_200 = (sample_rate * 200) // 1000
+        yield rtc.AudioFrame(
+            data=b"\x02\x00" * samples_200,
+            sample_rate=sample_rate,
+            num_channels=1,
+            samples_per_channel=samples_200,
+        )
+
+    default_smoothed = [f async for f in smooth_tts_frame_stream(_burst_200ms())]
+    assert len(default_smoothed) == 4  # 200ms split into 4 x 50ms LiveKit-aligned frames
+    assert all(f.samples_per_channel == 1200 for f in default_smoothed)
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test-key-12345")
+    dg_tts = build_tts("deepgram")
+    assert isinstance(getattr(dg_tts._opts, "word_tokenizer", None), tokenize.basic.SentenceTokenizer)
+
+    worker_src = Path(__file__).resolve().parents[1] / "agent" / "worker.py"
+    worker_text = worker_src.read_text(encoding="utf-8")
+    assert "aec_warmup_duration=0.4" in worker_text
+    assert "pre_connect_audio=False" in worker_text
+    assert "transcription_speed_factor=1.0" in worker_text
+
+
+
 
 
 

@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useGSAP } from "@gsap/react";
-import { gsap } from "gsap";
-import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LiveKitRoom, RoomAudioRenderer, useMaybeRoomContext } from "@livekit/components-react";
+import { AudioPresets, ConnectionState, type Room } from "livekit-client";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -28,17 +27,19 @@ import {
   type TranscriptEntry,
 } from "./components/Caller.tsx";
 import { Ledger, buildActionResults, deriveCurrentStatus, type MobileCallPane } from "./components/Ledger.tsx";
-import { DoctorAdmin } from "./components/DoctorAdmin.tsx";
-import { LegalModal, type LegalTab } from "./components/LegalModal.tsx";
-import { MetricsPanel } from "./components/MetricsPanel.tsx";
-import { Operator } from "./components/Operator.tsx";
-import { SettingsModal } from "./components/SettingsModal.tsx";
+import type { LegalTab } from "./components/LegalModal.tsx";
 import { WorkspaceSidebar, type WorkspaceNavGroup } from "./components/WorkspaceSidebar.tsx";
 import { VeriDeskCrest } from "./components/ui/BrandMark.tsx";
 import { Loader } from "./components/ui/loader.tsx";
+
+const DoctorAdmin = lazy(() => import("./components/DoctorAdmin.tsx").then((m) => ({ default: m.DoctorAdmin })));
+const LegalModal = lazy(() => import("./components/LegalModal.tsx").then((m) => ({ default: m.LegalModal })));
+const MetricsPanel = lazy(() => import("./components/MetricsPanel.tsx").then((m) => ({ default: m.MetricsPanel })));
+const Operator = lazy(() => import("./components/Operator.tsx").then((m) => ({ default: m.Operator })));
+const SettingsModal = lazy(() => import("./components/SettingsModal.tsx").then((m) => ({ default: m.SettingsModal })));
 import {
   classifyLiveKitFailure,
-  preflightMicrophone,
+  classifyMediaError,
   unlockWebAudio,
   VOICE_AUDIO_CAPTURE_OPTIONS,
   type MediaIssue,
@@ -242,8 +243,21 @@ interface NetworkNotice {
   message: string;
 }
 
-const BASE_POLL_MS = 1500;
+const BASE_POLL_MS = 1800;
+const ACTIVE_CALL_POLL_MS = 4000;
 const MAX_BACKOFF_MS = 20000;
+
+const LIVEKIT_ROOM_OPTIONS = {
+  adaptiveStream: false,
+  dynacast: false,
+  disconnectOnPageLeave: true,
+  audioCaptureDefaults: VOICE_AUDIO_CAPTURE_OPTIONS,
+  publishDefaults: {
+    audioPreset: AudioPresets.speech,
+    dtx: false,
+    red: true,
+  },
+};
 
 function deriveEventAgentState(events: CallEventItem[]): string {
   if (!events.length) return "idle";
@@ -372,12 +386,29 @@ function getLiveVerifiedPatient(
   return { id, name, phone };
 }
 
+function RoomInstanceBridge({ onRoomChange }: { onRoomChange: (room: Room | undefined) => void }) {
+  const room = useMaybeRoomContext();
+  useEffect(() => {
+    onRoomChange(room);
+    return () => onRoomChange(undefined);
+  }, [room, onRoomChange]);
+  return null;
+}
+
 export default function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [ownCallSecret, setOwnCallSecret] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
-  const [livekitConn, setLivekitConn] = useState<{ url: string; token: string; roomName: string } | null>(null);
+  const [livekitConn, setLivekitConn] = useState<{
+    url: string;
+    token: string;
+    roomName: string;
+    sessionToken: string;
+    callSecret: string | null;
+  } | null>(null);
+  const [callActive, setCallActive] = useState(false);
+  const [roomReady, setRoomReady] = useState(false);
   const [operatorConn, setOperatorConn] = useState<{ url: string; token: string; roomName: string } | null>(null);
   const [clientLatencies, setClientLatencies] = useState<number[]>([]);
   const [startingCall, setStartingCall] = useState(false);
@@ -401,8 +432,9 @@ export default function App() {
   const [patientHint, setPatientHint] = useState<PatientDisplayHint | null>(null);
   const [callEndedSummary, setCallEndedSummary] = useState<CallEndedSummaryData | null>(null);
 
-  const secondaryRef = useRef<HTMLDivElement>(null);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const lastOverviewJsonRef = useRef<string>("");
+  const lastSessionJsonRef = useRef<string>("");
   const userEndedCallRef = useRef<boolean>(false);
   const preserveOnNextStartRef = useRef<boolean>(false);
   const baselineRemoteTokenRef = useRef<string | null | undefined>(undefined);
@@ -412,6 +444,18 @@ export default function App() {
   const latestVerifiedNameRef = useRef<string | null>(null);
   const hasConnectedOnceRef = useRef<boolean>(false);
   const consecutiveFailuresRef = useRef<number>(0);
+  const standbyPreparingRef = useRef<boolean>(false);
+  const standbyAbortRef = useRef<AbortController | null>(null);
+  const activeRoomRef = useRef<Room | undefined>(undefined);
+  const callActiveRef = useRef<boolean>(false);
+
+  const handleRoomInstanceChange = useCallback((room: Room | undefined) => {
+    activeRoomRef.current = room;
+  }, []);
+
+  useEffect(() => {
+    callActiveRef.current = callActive;
+  }, [callActive]);
 
   const syncBackend = useCallback(
     async (overrideToken?: string | null, overrideSecret?: string | null): Promise<number> => {
@@ -439,7 +483,11 @@ export default function App() {
           throw new Error(`HTTP ${ovRes.status}`);
         }
         const data: OverviewResponse = await ovRes.json();
-        setOverview(data);
+        const ovJson = JSON.stringify(data);
+        if (ovJson !== lastOverviewJsonRef.current) {
+          lastOverviewJsonRef.current = ovJson;
+          setOverview(data);
+        }
 
         // On fresh load/reload, record the existing DB session token as baseline so an old call
         // or mock run never pre-populates Verified patient state until a new call starts.
@@ -453,9 +501,9 @@ export default function App() {
             ? data.active_session_token
             : null;
 
-        const targetToken = livekitConn ? effectiveToken : (effectiveToken ?? newlyStartedRemoteToken);
+        const targetToken = callActive ? effectiveToken : (effectiveToken ?? newlyStartedRemoteToken);
         if (targetToken) {
-          if (!livekitConn && targetToken !== effectiveToken) {
+          if (!callActive && targetToken !== effectiveToken) {
             setSessionToken(targetToken);
           }
           const sessHeaders: Record<string, string> = {};
@@ -473,14 +521,18 @@ export default function App() {
           }
           if (sRes.ok) {
             const sData: SessionDetail = await sRes.json();
-            setSessionDetail(sData);
+            const sJson = JSON.stringify(sData);
+            if (sJson !== lastSessionJsonRef.current) {
+              lastSessionJsonRef.current = sJson;
+              setSessionDetail(sData);
+            }
           }
         }
 
         consecutiveFailuresRef.current = 0;
         hasConnectedOnceRef.current = true;
         setNetworkNotice((prev) => (prev?.kind === "livekit" ? prev : null));
-        return BASE_POLL_MS;
+        return callActive ? ACTIVE_CALL_POLL_MS : BASE_POLL_MS;
       } catch {
         const fails = consecutiveFailuresRef.current + 1;
         consecutiveFailuresRef.current = fails;
@@ -496,7 +548,7 @@ export default function App() {
         return delay;
       }
     },
-    [sessionToken, ownCallSecret, livekitConn],
+    [sessionToken, ownCallSecret, callActive],
   );
 
   // Clear any legacy localStorage patient hint so every fresh page load starts unverified.
@@ -513,6 +565,14 @@ export default function App() {
     let timerId: number | undefined;
 
     const tick = async () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => {
+            void tick();
+          }, ACTIVE_CALL_POLL_MS);
+        }
+        return;
+      }
       const nextDelay = await syncBackend();
       if (!cancelled) {
         timerId = window.setTimeout(() => {
@@ -522,6 +582,11 @@ export default function App() {
     };
 
     void tick();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && !cancelled) {
+        void syncBackend();
+      }
+    };
     const onOnline = () => {
       consecutiveFailuresRef.current = 0;
       setNetworkNotice((prev) => (prev?.kind === "offline" ? null : prev));
@@ -533,11 +598,13 @@ export default function App() {
         message: "Offline — waiting for Wi-Fi or cellular data. Your transcript and appointments are preserved.",
       });
     };
+    document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
     return () => {
       cancelled = true;
       if (timerId !== undefined) window.clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
     };
@@ -564,55 +631,114 @@ export default function App() {
     };
   }, [mobileDrawerOpen]);
 
-  useGSAP(
-    () => {
-      if (sectionView === "call" || !secondaryRef.current) return;
-      const mm = gsap.matchMedia();
-      mm.add("(prefers-reduced-motion: no-preference)", () => {
-        gsap.fromTo(
-          secondaryRef.current,
-          { opacity: 0, y: 6 },
-          { opacity: 1, y: 0, duration: 0.2, ease: "power2.out" },
-        );
-      });
-      return () => mm.revert();
-    },
-    { dependencies: [sectionView] },
-  );
-
   const handleSnapshotTranscripts = useCallback((entries: TranscriptEntry[]) => {
     latestTranscriptsRef.current = entries;
   }, []);
 
+  // Background WebRTC standby pre-connect: keeps room + ICE + worker agent ready before Start Call is tapped.
+  useEffect(() => {
+    if (!overview?.providers?.livekit_configured) return;
+    if (livekitConn || callActive || startingCall || standbyPreparingRef.current) return;
+    let cancelled = false;
+    const abortCtrl = new AbortController();
+    standbyAbortRef.current = abortCtrl;
+    standbyPreparingRef.current = true;
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch("/api/call/start?standby=true", {
+          method: "POST",
+          signal: abortCtrl.signal,
+        });
+        if (!res.ok || cancelled || abortCtrl.signal.aborted) return;
+        const data = await res.json();
+        if (cancelled || abortCtrl.signal.aborted) return;
+        if (data.token && data.url && data.session_token) {
+          const nextSecret = typeof data.call_secret === "string" ? data.call_secret : null;
+          setRoomReady(false);
+          setLivekitConn({
+            url: data.url,
+            token: data.token,
+            roomName: data.room_name,
+            sessionToken: data.session_token,
+            callSecret: nextSecret,
+          });
+        }
+      } catch {
+        // Non-blocking: Start Call still connects directly on demand
+      } finally {
+        standbyPreparingRef.current = false;
+        if (standbyAbortRef.current === abortCtrl) {
+          standbyAbortRef.current = null;
+        }
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      abortCtrl.abort();
+      standbyPreparingRef.current = false;
+    };
+  }, [overview?.providers?.livekit_configured, livekitConn, callActive, startingCall]);
+
   const startCall = async () => {
-    if (startingCall) return;
+    if (startingCall || callActive) return;
     unlockWebAudio();
+    standbyAbortRef.current?.abort();
     userEndedCallRef.current = false;
     setCallEndedSummary(null);
-    setStartingCall(true);
     setCallError(null);
+    setMediaIssue(null);
     setNetworkNotice(null);
 
-    try {
-      const micProblem = await preflightMicrophone();
-      if (micProblem) {
-        setMediaIssue(micProblem);
-        setAgentVoiceState("idle");
-        return;
-      }
-      setMediaIssue(null);
+    const keepTranscript = preserveOnNextStartRef.current;
+    preserveOnNextStartRef.current = false;
+    if (!keepTranscript) {
+      setPreservedTranscripts([]);
+      latestTranscriptsRef.current = [];
+      setLiveEvents([]);
+      lastSessionJsonRef.current = "";
+      setSessionDetail(null);
+      setClientLatencies([]);
+    }
 
-      const keepTranscript = preserveOnNextStartRef.current;
-      preserveOnNextStartRef.current = false;
-      if (!keepTranscript) {
-        setPreservedTranscripts([]);
-        latestTranscriptsRef.current = [];
-        setLiveEvents([]);
-        setSessionDetail(null);
-        setClientLatencies([]);
+    // Fast path: standby WebRTC room is already connected in background -> activate & capture mic inside click gesture!
+    if (livekitConn) {
+      const tok = livekitConn.sessionToken;
+      const sec = livekitConn.callSecret;
+      const room = activeRoomRef.current;
+      if (room) {
+        void room.startAudio().catch(() => {});
+        if (room.state === ConnectionState.Connected) {
+          try {
+            const packet = new TextEncoder().encode(JSON.stringify({ type: "call_activate" }));
+            void room.localParticipant.publishData(packet, { topic: "veridesk.control", reliable: true }).catch(() => {});
+          } catch {
+            // ConnectedCaller also guarantees call_activate idempotently
+          }
+          void room.localParticipant
+            .setMicrophoneEnabled(true, VOICE_AUDIO_CAPTURE_OPTIONS)
+            .then(() => setMediaIssue(null))
+            .catch((err) => setMediaIssue(classifyMediaError(err)));
+        }
       }
+      setSessionToken(tok);
+      setOwnCallSecret(sec);
       setAgentVoiceState("connecting");
+      setCallActive(true);
+      void fetch(`/api/call/${encodeURIComponent(tok)}/activate`, {
+        method: "POST",
+        headers: sec ? { "X-Call-Secret": sec } : {},
+      }).catch(() => {});
+      void syncBackend(tok, sec);
+      return;
+    }
 
+    // Fallback path: user tapped before background pre-connect finished -> connect directly now.
+    setStartingCall(true);
+    setAgentVoiceState("connecting");
+    try {
       const res = await fetch("/api/call/start", { method: "POST" });
       if (res.status === 429) {
         const retrySec = Number(res.headers.get("Retry-After")) || 10;
@@ -630,7 +756,15 @@ export default function App() {
       setSessionToken(data.session_token);
       setOwnCallSecret(nextSecret);
       if (data.token && data.url) {
-        setLivekitConn({ url: data.url, token: data.token, roomName: data.room_name });
+        setRoomReady(false);
+        setLivekitConn({
+          url: data.url,
+          token: data.token,
+          roomName: data.room_name,
+          sessionToken: data.session_token,
+          callSecret: nextSecret,
+        });
+        setCallActive(true);
       } else {
         setCallError(data.warning || "Voice service credentials are not configured in .env yet.");
         setAgentVoiceState("idle");
@@ -668,13 +802,16 @@ export default function App() {
     preserveOnNextStartRef.current = false;
     capturePostCallSummary();
     baselineRemoteTokenRef.current = overview?.active_session_token ?? sessionToken ?? null;
+    setCallActive(false);
     setPreservedTranscripts([]);
     latestTranscriptsRef.current = [];
     setLiveEvents([]);
+    lastSessionJsonRef.current = "";
     setSessionDetail(null);
     setSessionToken(null);
     setPatientHint(null);
     setMediaIssue(null);
+    setRoomReady(false);
     setLivekitConn(null);
     setOwnCallSecret(null);
     setClientLatencies([]);
@@ -757,15 +894,15 @@ export default function App() {
   };
 
   const mergedEvents = sessionDetail?.events?.length ? sessionDetail.events : liveEvents;
-  const simulationActive = !livekitConn && mergedEvents.length > 0;
-  const effectiveConnected = Boolean(livekitConn) || simulationActive;
-  const effectiveVoiceState = livekitConn ? agentVoiceState : deriveEventAgentState(mergedEvents);
+  const simulationActive = !callActive && mergedEvents.length > 0;
+  const effectiveConnected = callActive || simulationActive;
+  const effectiveVoiceState = callActive ? agentVoiceState : deriveEventAgentState(mergedEvents);
   const pendingHandoffs = (overview?.handoff_tickets ?? []).filter((t) => t.status === "PENDING");
   const presence = getPresenceStatus(effectiveConnected, mergedEvents, pendingHandoffs.length, effectiveVoiceState);
   const liveVerified = getLiveVerifiedPatient(sessionDetail, mergedEvents);
-  const activeVerifiedId = (livekitConn || simulationActive) ? liveVerified.id : null;
+  const activeVerifiedId = effectiveConnected ? liveVerified.id : null;
   const activeVerifiedName =
-    (livekitConn || simulationActive) ? (liveVerified.name ?? patientHint?.patientName ?? null) : null;
+    effectiveConnected ? (liveVerified.name ?? patientHint?.patientName ?? null) : null;
 
   latestEventsRef.current = mergedEvents;
   latestAppointmentsRef.current = overview?.appointments ?? [];
@@ -836,7 +973,17 @@ export default function App() {
     pendingHandoffs.length,
   );
   const ledgerActions = buildActionResults(mergedEvents);
-  const clinicDoctors = overview?.doctors?.length ? overview.doctors : DEFAULT_CLINIC_DOCTORS;
+  const clinicDoctors = useMemo(
+    () => (overview?.doctors?.length ? overview.doctors : DEFAULT_CLINIC_DOCTORS),
+    [overview?.doctors],
+  );
+  const mobileStatusSummary = useMemo(
+    () => ({ label: ledgerStatus.title, toneClass: ledgerStatus.toneClass }),
+    [ledgerStatus.title, ledgerStatus.toneClass],
+  );
+  const handleDismissCallSummary = useCallback(() => setCallEndedSummary(null), []);
+  const handleLatencySample = useCallback((ms: number) => setClientLatencies((prev) => [...prev, ms]), []);
+  const handleOpenMobileProof = useCallback(() => setMobileCallTab("proof"), []);
   const visibleAppointmentCount = activeVerifiedId
     ? (overview?.appointments ?? []).filter((a) => a.patient_id === activeVerifiedId).length
     : (overview?.appointments ?? []).length;
@@ -849,7 +996,7 @@ export default function App() {
           id: "call",
           label: "Voice Desk",
           icon: <Phone size={15} />,
-          badge: livekitConn ? "Live" : undefined,
+          badge: callActive ? "Live" : undefined,
           badgeTone: "live",
         },
         {
@@ -906,7 +1053,10 @@ export default function App() {
 
   const callerPanel = (
     <Caller
-      connected={Boolean(livekitConn)}
+      connected={callActive}
+      roomPreconnected={Boolean(livekitConn) && roomReady}
+      hasRoomContext={Boolean(livekitConn)}
+      livekitConfigured={overview ? Boolean(overview.providers?.livekit_configured) : undefined}
       startingCall={startingCall}
       roomName={livekitConn?.roomName ?? null}
       sessionToken={sessionToken}
@@ -918,19 +1068,19 @@ export default function App() {
       mediaIssue={mediaIssue}
       preservedTranscripts={preservedTranscripts}
       callEndedSummary={callEndedSummary}
-      onDismissCallSummary={() => setCallEndedSummary(null)}
+      onDismissCallSummary={handleDismissCallSummary}
       onStartCall={() => void startCall()}
       onRetryMic={() => void startCall()}
       onMediaIssue={setMediaIssue}
       onSnapshotTranscripts={handleSnapshotTranscripts}
       onEndCall={endCall}
-      onLatencySample={(ms) => setClientLatencies((prev) => [...prev, ms])}
+      onLatencySample={handleLatencySample}
       onDataEvent={handleDataEvent}
       onAgentStateChange={setAgentVoiceState}
       polledEvents={mergedEvents}
       mobileHidden={mobileCallTab !== "conversation"}
-      mobileStatusSummary={{ label: ledgerStatus.title, toneClass: ledgerStatus.toneClass }}
-      onOpenMobileProof={() => setMobileCallTab("proof")}
+      mobileStatusSummary={mobileStatusSummary}
+      onOpenMobileProof={handleOpenMobileProof}
     />
   );
 
@@ -991,7 +1141,7 @@ export default function App() {
               >
                 <Phone size={16} aria-hidden="true" />
                 <span>Voice Desk</span>
-                {livekitConn && <span className="pill green" style={{ marginLeft: "auto" }}>Live</span>}
+                {callActive && <span className="pill green" style={{ marginLeft: "auto" }}>Live</span>}
               </button>
               <button
                 type="button"
@@ -1230,27 +1380,39 @@ export default function App() {
             <div className="call-grid-layout" style={{ display: sectionView === "call" ? undefined : "none" }}>
               {livekitConn ? (
                 <LiveKitRoom
+                  key={livekitConn.roomName}
                   serverUrl={livekitConn.url}
                   token={livekitConn.token}
                   connect={true}
-                  audio={VOICE_AUDIO_CAPTURE_OPTIONS}
-                  options={{
-                    audioCaptureDefaults: VOICE_AUDIO_CAPTURE_OPTIONS,
-                    disconnectOnPageLeave: true,
-                  }}
+                  audio={false}
+                  options={LIVEKIT_ROOM_OPTIONS}
                   video={false}
+                  onConnected={() => {
+                    setRoomReady(true);
+                  }}
                   onMediaDeviceFailure={(failure) => {
-                    setMediaIssue(classifyLiveKitFailure(failure));
+                    if (callActiveRef.current) {
+                      setMediaIssue(classifyLiveKitFailure(failure));
+                    }
                   }}
                   onError={() => {
-                    setNetworkNotice({
-                      kind: "livekit",
-                      message: "Voice audio connection experienced an error — tap Reconnect Call to continue.",
-                    });
+                    if (callActiveRef.current) {
+                      setNetworkNotice({
+                        kind: "livekit",
+                        message: "Voice audio connection experienced an error — tap Reconnect Call to continue.",
+                      });
+                    }
                   }}
                   onDisconnected={() => {
+                    const wasInCall = callActiveRef.current;
+                    setCallActive(false);
+                    setRoomReady(false);
                     setLivekitConn(null);
                     setAgentVoiceState("idle");
+                    if (!wasInCall) {
+                      userEndedCallRef.current = false;
+                      return;
+                    }
                     capturePostCallSummary();
                     if (!userEndedCallRef.current) {
                       if (latestTranscriptsRef.current.length > 0) {
@@ -1264,6 +1426,7 @@ export default function App() {
                     } else {
                       baselineRemoteTokenRef.current = overview?.active_session_token ?? sessionToken ?? null;
                       setLiveEvents([]);
+                      lastSessionJsonRef.current = "";
                       setSessionDetail(null);
                       setSessionToken(null);
                       setOwnCallSecret(null);
@@ -1275,7 +1438,8 @@ export default function App() {
                   }}
                   style={{ display: "contents" }}
                 >
-                  <RoomAudioRenderer />
+                  <RoomInstanceBridge onRoomChange={handleRoomInstanceChange} />
+                  <RoomAudioRenderer muted={!callActive} />
                   {callerPanel}
                 </LiveKitRoom>
               ) : (
@@ -1296,7 +1460,7 @@ export default function App() {
             </div>
 
             {sectionView !== "call" && (
-              <div ref={secondaryRef} className="secondary-view-wrap">
+              <div key={sectionView} className="secondary-view-wrap">
                 <div className="view-header-bar">
                   <button
                     type="button"
@@ -1306,16 +1470,24 @@ export default function App() {
                   >
                     <ArrowLeft size={14} aria-hidden="true" /> Back to Voice Desk
                   </button>
-                  {livekitConn && <span className="pill green">Voice call active in background</span>}
+                  {callActive && <span className="pill green">Voice call active in background</span>}
                 </div>
 
                 {sectionView === "metrics" && (
-                  <MetricsPanel
-                    sessionDetail={sessionDetail}
-                    events={mergedEvents}
-                    overview={overview}
-                    clientLatencies={clientLatencies}
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="panel-surface" style={{ padding: 28, display: "flex", alignItems: "center", gap: 10 }}>
+                        <Loader size="sm" /> <span style={{ color: "var(--ink-muted)", fontSize: 13 }}>Loading metrics…</span>
+                      </div>
+                    }
+                  >
+                    <MetricsPanel
+                      sessionDetail={sessionDetail}
+                      events={mergedEvents}
+                      overview={overview}
+                      clientLatencies={clientLatencies}
+                    />
+                  </Suspense>
                 )}
 
                 {sectionView === "patients" && (
@@ -1439,30 +1611,46 @@ export default function App() {
                 )}
 
                 {sectionView === "doctor-admin" && (
-                  <DoctorAdmin
-                    doctors={clinicDoctors}
-                    authToken={doctorAuth?.token ?? null}
-                    authDoctor={doctorAuth?.doctor ?? null}
-                    onAuthSuccess={handleDoctorAuthSuccess}
-                    onAuthClear={handleDoctorAuthClear}
-                    onOverviewRefresh={handleDoctorOverviewRefresh}
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="panel-surface" style={{ padding: 28, display: "flex", alignItems: "center", gap: 10 }}>
+                        <Loader size="sm" /> <span style={{ color: "var(--ink-muted)", fontSize: 13 }}>Loading doctor admin…</span>
+                      </div>
+                    }
+                  >
+                    <DoctorAdmin
+                      doctors={clinicDoctors}
+                      authToken={doctorAuth?.token ?? null}
+                      authDoctor={doctorAuth?.doctor ?? null}
+                      onAuthSuccess={handleDoctorAuthSuccess}
+                      onAuthClear={handleDoctorAuthClear}
+                      onOverviewRefresh={handleDoctorOverviewRefresh}
+                    />
+                  </Suspense>
                 )}
 
                 {sectionView === "operator" && (
-                  <Operator
-                    overview={overview}
-                    connected={Boolean(livekitConn)}
-                    events={mergedEvents}
-                    onRefresh={() => {
-                      void syncBackend();
-                    }}
-                    onJoinAsOperator={(url, token, roomName) => setOperatorConn({ url, token, roomName })}
-                    controlledTab={operatorTab}
-                    onTabChange={setOperatorTab}
-                    unlocked={operatorUnlocked}
-                    onUnlockedChange={setOperatorUnlocked}
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="panel-surface" style={{ padding: 28, display: "flex", alignItems: "center", gap: 10 }}>
+                        <Loader size="sm" /> <span style={{ color: "var(--ink-muted)", fontSize: 13 }}>Loading operator console…</span>
+                      </div>
+                    }
+                  >
+                    <Operator
+                      overview={overview}
+                      connected={callActive}
+                      events={mergedEvents}
+                      onRefresh={() => {
+                        void syncBackend();
+                      }}
+                      onJoinAsOperator={(url, token, roomName) => setOperatorConn({ url, token, roomName })}
+                      controlledTab={operatorTab}
+                      onTabChange={setOperatorTab}
+                      unlocked={operatorUnlocked}
+                      onUnlockedChange={setOperatorUnlocked}
+                    />
+                  </Suspense>
                 )}
               </div>
             )}
@@ -1470,28 +1658,36 @@ export default function App() {
         </div>
       </div>
 
-      <LegalModal
-        activeTab={legalTab}
-        onTabChange={setLegalTab}
-        onClose={() => setLegalTab(null)}
-      />
+      {legalTab && (
+        <Suspense fallback={null}>
+          <LegalModal
+            activeTab={legalTab}
+            onTabChange={setLegalTab}
+            onClose={() => setLegalTab(null)}
+          />
+        </Suspense>
+      )}
 
-      <SettingsModal
-        open={settingsOpen}
-        sessionToken={livekitConn && ownCallSecret ? sessionToken : null}
-        callSecret={livekitConn ? ownCallSecret : null}
-        verifiedPatientId={livekitConn && ownCallSecret ? liveVerified.id : null}
-        verifiedPatientName={livekitConn && ownCallSecret ? activeVerifiedName : null}
-        activePhoneHint={patientHint?.phone ?? null}
-        onClose={() => setSettingsOpen(false)}
-        onPinResetSuccess={(pid, pname) => {
-          setPatientHint((prev) => ({
-            patientId: pid,
-            patientName: pname,
-            phone: prev?.phone ?? null,
-          }));
-        }}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            sessionToken={callActive && ownCallSecret ? sessionToken : null}
+            callSecret={callActive ? ownCallSecret : null}
+            verifiedPatientId={callActive && ownCallSecret ? liveVerified.id : null}
+            verifiedPatientName={callActive && ownCallSecret ? activeVerifiedName : null}
+            activePhoneHint={patientHint?.phone ?? null}
+            onClose={() => setSettingsOpen(false)}
+            onPinResetSuccess={(pid, pname) => {
+              setPatientHint((prev) => ({
+                patientId: pid,
+                patientName: pname,
+                phone: prev?.phone ?? null,
+              }));
+            }}
+          />
+        </Suspense>
+      )}
 
       {operatorConn && (
         <div className="operator-joined-toast">

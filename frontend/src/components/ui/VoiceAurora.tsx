@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { getSharedAudioContext } from "../../lib/media.ts";
 
 export interface VoiceAuroraProps {
   /** Whether a voice call or live telemetry session is active. */
@@ -78,17 +79,21 @@ export function VoiceAurora({
   const mutedRef = useRef(micMuted);
   const onEnergyRef = useRef(onEnergyChange);
   const telemetryBurstRef = useRef(0);
+  const kickLoopRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     activeRef.current = active;
+    kickLoopRef.current();
   }, [active]);
 
   useEffect(() => {
     stateRef.current = voiceState;
+    kickLoopRef.current();
   }, [voiceState]);
 
   useEffect(() => {
     mutedRef.current = micMuted;
+    kickLoopRef.current();
   }, [micMuted]);
 
   useEffect(() => {
@@ -98,6 +103,7 @@ export function VoiceAurora({
   useEffect(() => {
     if (telemetryPulseKey === undefined || telemetryPulseKey === "" || telemetryPulseKey === 0) return;
     telemetryBurstRef.current = 0.82;
+    kickLoopRef.current();
   }, [telemetryPulseKey]);
 
   // Attach/detach Web Audio AnalyserNode bindings cleanly whenever tracks change or call ends.
@@ -127,21 +133,8 @@ export function VoiceAurora({
       return;
     }
 
-    const AudioCtx =
-      typeof window !== "undefined"
-        ? window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-        : undefined;
-    if (!AudioCtx) return;
-
-    if (!ctxRef.current || ctxRef.current.state === "closed") {
-      try {
-        ctxRef.current = new AudioCtx();
-      } catch {
-        return;
-      }
-    }
-    const audioCtx = ctxRef.current;
+    const audioCtx = getSharedAudioContext();
+    if (!audioCtx) return;
     if (audioCtx.state === "suspended") {
       void audioCtx.resume().catch(() => {});
     }
@@ -169,6 +162,9 @@ export function VoiceAurora({
 
     bindTrack(localStreamTrack, hasLocal, localBindingRef);
     bindTrack(remoteStreamTrack, hasRemote, remoteBindingRef);
+    if (hasLocal || hasRemote) {
+      kickLoopRef.current();
+    }
 
     return () => {
       detachBinding(localBindingRef);
@@ -176,12 +172,9 @@ export function VoiceAurora({
     };
   }, [active, micMuted, localStreamTrack, remoteStreamTrack]);
 
-  // Close owned AudioContext cleanly on unmount so zero hardware handles leak.
+  // Shared browser AudioContext stays managed globally in lib/media.ts so no hardware handles leak.
   useEffect(() => {
     return () => {
-      if (ctxRef.current && ctxRef.current.state !== "closed") {
-        void ctxRef.current.close().catch(() => {});
-      }
       ctxRef.current = null;
     };
   }, []);
@@ -198,13 +191,25 @@ export function VoiceAurora({
 
     let widthCss = Math.max(240, canvas.clientWidth || 480);
     let heightCss = Math.max(28, canvas.clientHeight || 36);
+    let stepPx = Math.max(6, Math.floor(widthCss / 56));
+    let envLut: number[] = [];
+    const rebuildEnvelopeLut = () => {
+      stepPx = Math.max(6, Math.floor(widthCss / 56));
+      const next: number[] = [];
+      for (let x = 0; x <= widthCss; x += stepPx) {
+        const u = x / widthCss;
+        next.push(Math.pow(Math.sin(u * Math.PI), 1.35));
+      }
+      envLut = next;
+    };
     const resize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       widthCss = Math.max(240, canvas.clientWidth || 480);
       heightCss = Math.max(28, canvas.clientHeight || 36);
       canvas.width = Math.round(widthCss * dpr);
       canvas.height = Math.round(heightCss * dpr);
       ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+      rebuildEnvelopeLut();
     };
     resize();
 
@@ -293,20 +298,16 @@ export function VoiceAurora({
         },
       ];
 
-      const step = Math.max(4, Math.floor(widthCss / 96));
       for (const layer of layers) {
         const amp = (activeRef.current ? layer.ampBase : layer.ampBase * 0.55) + energy * layer.ampBoost;
         ctx2d.save();
         ctx2d.beginPath();
         ctx2d.lineWidth = layer.lineWidth;
         ctx2d.strokeStyle = layer.stroke;
-        ctx2d.shadowColor = layer.stroke;
-        ctx2d.shadowBlur = reduced ? 4 : layer.glow + energy * 10;
 
-        for (let x = 0; x <= widthCss; x += step) {
+        for (let x = 0, idx = 0; x <= widthCss; x += stepPx, idx++) {
           const u = x / widthCss;
-          // Hanning-style tapered ends keep aurora ribbons anchored seamlessly inside panel edges
-          const envelope = Math.pow(Math.sin(u * Math.PI), 1.35);
+          const envelope = envLut[idx] ?? 0;
           const wave =
             Math.sin(u * Math.PI * layer.freq + phase * layer.phaseMul) * 0.65 +
             Math.cos(u * Math.PI * (layer.freq * 1.6) - phase * (layer.phaseMul * 0.8)) * 0.35;
@@ -316,11 +317,10 @@ export function VoiceAurora({
         }
         ctx2d.stroke();
 
-        // Soft fill skirt toward the horizon baseline
+        // Soft fill skirt toward the horizon baseline (no heavy shadowBlur passes so multi-tab laptops & phones stay 0-glitch)
         ctx2d.lineTo(widthCss, midY);
         ctx2d.lineTo(0, midY);
         ctx2d.closePath();
-        ctx2d.shadowBlur = 0;
         ctx2d.fillStyle = layer.fillTop;
         ctx2d.fill();
         ctx2d.restore();
@@ -334,7 +334,19 @@ export function VoiceAurora({
       };
     }
 
+    const FRAME_MIN_MS = 40; // ~25 fps saves main-thread/GPU overhead while keeping waves responsive
+    let lastDrawAt = -Infinity;
+
     const tick = (now: number) => {
+      raf = 0;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (now - lastDrawAt < FRAME_MIN_MS) {
+        raf = requestAnimationFrame(tick);
+        return;
+      }
+      lastDrawAt = now;
       const dt = Math.min((now - lastTs) / 1000, 0.08);
       const localSample = mutedRef.current
         ? { energy: 0, centroid: 0.35 }
@@ -388,13 +400,42 @@ export function VoiceAurora({
         }
       }
 
-      raf = requestAnimationFrame(tick);
+      const stillMoving =
+        activeRef.current ||
+        telemetryBurstRef.current > 0.01 ||
+        smoothEnergy > 0.01 ||
+        (!mutedRef.current && Boolean(localBindingRef.current)) ||
+        Boolean(remoteBindingRef.current);
+
+      if (stillMoving) {
+        raf = requestAnimationFrame(tick);
+      }
     };
 
-    raf = requestAnimationFrame(tick);
+    kickLoopRef.current = () => {
+      if (!raf && (typeof document === "undefined" || document.visibilityState === "visible")) {
+        lastTs = performance.now();
+        raf = requestAnimationFrame(tick);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        kickLoopRef.current();
+      } else if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    // Draw initial frame and only continue looping when active/animating
+    kickLoopRef.current();
 
     return () => {
       cancelAnimationFrame(raf);
+      kickLoopRef.current = () => {};
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       ro?.disconnect();
     };
   }, []);

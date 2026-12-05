@@ -179,16 +179,60 @@ class ClinicService:
         speech_provider: str = "deepgram",
         llm_provider: str = "google",
         caller_label: str = "WebRTC Caller",
+        status: str = "ACTIVE",
     ) -> None:
+        safe_status = "STANDBY" if str(status or "").upper() == "STANDBY" else "ACTIVE"
         with immediate_tx(self.conn):
             self.conn.execute(
                 """
                 INSERT OR IGNORE INTO call_sessions
-                (session_token, room_name, caller_label, speech_provider, llm_provider, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (session_token, room_name, caller_label, speech_provider, llm_provider, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (session_token, room_name, caller_label, speech_provider, llm_provider, now_ist_iso()),
+                (session_token, room_name, caller_label, speech_provider, llm_provider, safe_status, now_ist_iso()),
             )
+
+    def activate_session(self, session_token: str) -> dict[str, Any]:
+        """Promote a pre-warmed STANDBY session to ACTIVE idempotently when the caller starts the call."""
+        with immediate_tx(self.conn):
+            row = self.conn.execute(
+                "SELECT session_token, status, verified_patient_id FROM call_sessions WHERE session_token = ?",
+                (session_token,),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "error": "NOT_FOUND"}
+            cur_status = str(row["status"] or "ACTIVE")
+            if cur_status == "STANDBY":
+                self.conn.execute(
+                    "UPDATE call_sessions SET status = 'ACTIVE' WHERE session_token = ?",
+                    (session_token,),
+                )
+                cur_status = "ACTIVE"
+        return {
+            "ok": True,
+            "session_token": session_token,
+            "status": cur_status,
+        }
+
+    def prune_stale_standby_sessions(self, *, keep_latest: int = 8) -> None:
+        """Remove abandoned unactivated STANDBY sessions with no events so pre-warming never bloats SQLite."""
+        with immediate_tx(self.conn):
+            rows = self.conn.execute(
+                """
+                SELECT cs.session_token
+                FROM call_sessions cs
+                WHERE cs.status = 'STANDBY'
+                  AND NOT EXISTS (SELECT 1 FROM call_events ce WHERE ce.session_token = cs.session_token)
+                ORDER BY cs.created_at DESC
+                """
+            ).fetchall()
+            stale = [r["session_token"] for r in rows[keep_latest:]]
+            if stale:
+                placeholders = ",".join("?" for _ in stale)
+                self.conn.execute(
+                    f"DELETE FROM call_sessions WHERE session_token IN ({placeholders}) AND status = 'STANDBY'",
+                    tuple(stale),
+                )
 
     def _get_session(self, session_token: str) -> sqlite3.Row:
         with db_lock(self.conn):

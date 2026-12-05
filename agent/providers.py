@@ -8,7 +8,7 @@ import os
 from typing import Any
 
 from dotenv import load_dotenv
-from livekit.agents import inference, llm, stt, tts, vad
+from livekit.agents import inference, llm, stt, tokenize, tts, vad
 from livekit.plugins import deepgram, google, openai, sarvam, silero
 
 from agent.fallbacks import ProviderCircuitBreaker, resolve_llm_chain, resolve_stt_chain, resolve_tts_chain
@@ -42,8 +42,56 @@ def is_groq_configured() -> bool:
 
 
 def get_locked_sarvam_speaker() -> str:
-    """Return the single locked Sarvam Bulbul speaker voice shared across all languages."""
+    """Return the default Sarvam Bulbul speaker voice used for English/Hinglish code-mixed speech."""
     return os.getenv("SARVAM_TTS_SPEAKER", "simran_enhi_customer").strip() or "simran_enhi_customer"
+
+
+def resolve_sarvam_tts_options(language: str = "en", model: str | None = None) -> tuple[str, str]:
+    """Resolve (target_language_code, compatible_speaker) for Sarvam Bulbul TTS without cross-model mismatch."""
+    resolved_model = (model or os.getenv("SARVAM_TTS_MODEL", "bulbul:v4-flash")).strip() or "bulbul:v4-flash"
+    lang = (language or "en").strip().lower()
+    is_v3 = resolved_model == "bulbul:v3"
+
+    if lang.startswith("mr"):
+        if is_v3:
+            return "mr-IN", os.getenv("SARVAM_V3_MARATHI_SPEAKER", "ishita").strip() or "ishita"
+        return "mr-IN", os.getenv("SARVAM_MARATHI_TTS_SPEAKER", "ishita_mr_conversational").strip() or "ishita_mr_conversational"
+
+    if lang == "hi":
+        if is_v3:
+            return "hi-IN", os.getenv("SARVAM_V3_HINDI_SPEAKER", "simran").strip() or "simran"
+        return "hi-IN", os.getenv("SARVAM_HINDI_TTS_SPEAKER", "simran_hi_conversation").strip() or "simran_hi_conversation"
+
+    if is_v3:
+        return "en-IN", os.getenv("SARVAM_V3_SPEAKER", "simran").strip() or "simran"
+    return "en-IN", get_locked_sarvam_speaker()
+
+
+def apply_tts_language_routing(tts_inst: Any, speech_provider: str, language: str) -> None:
+    """Dynamically route native TTS language/speaker/model across direct instances and FallbackAdapter."""
+    if tts_inst is None:
+        return
+    targets = list(getattr(tts_inst, "_tts_instances", []) or [])
+    if not targets:
+        targets = [tts_inst]
+
+    for inst in targets:
+        update_fn = getattr(inst, "update_options", None)
+        if not callable(update_fn):
+            continue
+        prov_label = str(getattr(inst, "provider", "") or speech_provider).lower()
+        try:
+            if "sarvam" in prov_label:
+                target_lang, speaker = resolve_sarvam_tts_options(
+                    language=language,
+                    model=str(getattr(inst, "model", "") or ""),
+                )
+                update_fn(target_language_code=target_lang, speaker=speaker)
+            elif "deepgram" in prov_label:
+                target_model = resolve_deepgram_tts_model(language)
+                update_fn(model=target_model)
+        except Exception as exc:
+            logger.debug("TTS language routing update skipped for %s: %s", prov_label, exc)
 
 
 def get_provider_names() -> tuple[str, str]:
@@ -158,17 +206,21 @@ def resolve_deepgram_tts_model(language: str = "en") -> str:
 
 
 def build_tts(speech_provider: str | None = None, *, language: str = "en") -> tts.TTS:
-    """Instantiate low-latency streaming TTS (Sarvam Bulbul primary, Deepgram Flux TTSv2 fallback -> aura-2)."""
+    """Instantiate low-latency smooth streaming TTS (Sarvam inline WAV 24kHz primary, Deepgram Flux TTSv2 fallback)."""
     provider, _ = resolve_effective_providers(speech_provider=speech_provider)
     if provider == "sarvam":
+        sarvam_model = os.getenv("SARVAM_TTS_MODEL", "bulbul:v4-flash").strip() or "bulbul:v4-flash"
+        target_lang, speaker = resolve_sarvam_tts_options(language=language, model=sarvam_model)
         return sarvam.TTS(
-            model=os.getenv("SARVAM_TTS_MODEL", "bulbul:v4-flash"),
-            target_language_code="en-IN",
-            speaker=get_locked_sarvam_speaker(),
-            speech_sample_rate=22050,
-            min_buffer_size=35,
-            max_chunk_length=120,
-            pace=1.02,
+            model=sarvam_model,
+            target_language_code=target_lang,
+            speaker=speaker,
+            speech_sample_rate=24000,
+            output_audio_codec="wav",
+            min_buffer_size=30,
+            max_chunk_length=320,
+            pace=1.0,
+            enable_preprocessing=True,
         )
     tts_v2_cls = getattr(deepgram, "TTSv2", None)
     if tts_v2_cls is not None:
@@ -177,6 +229,7 @@ def build_tts(speech_provider: str | None = None, *, language: str = "en") -> tt
                 model=resolve_deepgram_tts_model(language),
                 encoding="linear16",
                 sample_rate=24000,
+                word_tokenizer=tokenize.basic.SentenceTokenizer(min_sentence_len=12),
             )
         except Exception as exc:
             logger.warning("Deepgram TTSv2 unavailable or failed (%s); falling back to aura-2.", exc)
@@ -296,6 +349,11 @@ def is_preemptive_generation_enabled() -> bool:
     return os.getenv("PREEMPTIVE_GENERATION", "false").strip().lower() in ("1", "true", "yes", "on")
 
 
+def is_preemptive_tts_enabled() -> bool:
+    """Return True when PREEMPTIVE_TTS is enabled via env (defaults to False for unit tests)."""
+    return os.getenv("PREEMPTIVE_TTS", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def build_vad_and_turn_handling(
     speech_provider: str | None = None,
     prewarmed_vad: vad.VAD | None = None,
@@ -304,7 +362,7 @@ def build_vad_and_turn_handling(
     provider, _ = resolve_effective_providers(speech_provider=speech_provider)
     preemptive_cfg = {
         "enabled": is_preemptive_generation_enabled(),
-        "preemptive_tts": False,
+        "preemptive_tts": is_preemptive_tts_enabled(),
         "max_speech_duration": 10.0,
         "max_retries": 2,
     }

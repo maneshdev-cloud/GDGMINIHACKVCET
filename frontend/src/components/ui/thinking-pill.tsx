@@ -284,7 +284,7 @@ export function ThinkingPill({
     const lose = gl.getExtension("WEBGL_lose_context")
 
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.25)
     const pw = Math.round(width * dpr)
     const phh = Math.round(h * dpr)
 
@@ -295,7 +295,7 @@ export function ThinkingPill({
     let phase = 0
     let last = performance.now()
     let lastDraw = -Infinity
-    const FRAME_MS = 40 // ~25 fps saves GPU power while maintaining smooth aurora sweep
+    const FRAME_MS = 50 // ~20 fps keeps ambient shader crisp while minimizing GPU fill-rate on phones & multi-tab laptops
 
     let prog: WebGLProgram | null = null
     let vs: WebGLShader | null = null
@@ -636,7 +636,7 @@ export function ThinkingPill({
           userSelect: "none",
         }}
       >
-        {/* Dark glass badge behind text guarantees crisp >7:1 contrast across every aurora wave crest */}
+        {/* Dark solid badge behind text avoids expensive composite backdrop-filter readbacks over the canvas */}
         <span
           ref={textRef}
           style={{
@@ -645,10 +645,8 @@ export function ThinkingPill({
             maxWidth: "calc(100% - 10px)",
             padding: h < 36 ? "2px 11px" : "3px 14px",
             borderRadius: "9999px",
-            background: "rgba(6, 10, 22, 0.72)",
-            backdropFilter: "blur(6px)",
-            WebkitBackdropFilter: "blur(6px)",
-            border: "1px solid rgba(255, 255, 255, 0.12)",
+            background: "rgba(6, 10, 22, 0.86)",
+            border: "1px solid rgba(255, 255, 255, 0.14)",
             boxShadow: "0 1px 6px rgba(0, 0, 0, 0.45)",
             ...(fallback ? { opacity: active ? 1 : 0.75, transition: "opacity 0.6s ease" } : null),
           }}

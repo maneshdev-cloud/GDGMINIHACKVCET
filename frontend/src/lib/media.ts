@@ -31,6 +31,25 @@ const INSECURE_CONTEXT_ISSUE: MediaIssue = {
 let sharedAudioCtx: AudioContext | null = null;
 
 /**
+ * Return the single shared browser AudioContext reused across unlock and waveform analysis.
+ */
+export function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const AudioCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtor) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtor();
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Returns an actionable notice if the page is loaded on an insecure HTTP LAN origin
  * where browsers block navigator.mediaDevices / microphone access.
  */
@@ -145,21 +164,16 @@ export function classifyLiveKitFailure(failure?: MediaDeviceFailure): MediaIssue
 export function unlockWebAudio(): void {
   if (typeof window === "undefined") return;
   try {
-    const AudioCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtor) return;
-    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
-      sharedAudioCtx = new AudioCtor();
-    }
-    if (sharedAudioCtx.state === "suspended") {
-      void sharedAudioCtx.resume().catch(() => {});
+    const ctx = getSharedAudioContext();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => {});
     }
     // Silent 1-sample buffer permanently primes audio output on mobile WebKit for the active session.
-    const buffer = sharedAudioCtx.createBuffer(1, 1, 22050);
-    const source = sharedAudioCtx.createBufferSource();
+    const buffer = ctx.createBuffer(1, 1, 22050);
+    const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(sharedAudioCtx.destination);
+    source.connect(ctx.destination);
     source.start(0);
   } catch {
     // Ignore environments without Web Audio API

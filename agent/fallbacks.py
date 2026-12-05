@@ -15,6 +15,34 @@ SAFE_MODE_CALLBACK_SPEECH = (
     "Maine aapki priority callback request doctor ke desk par bhej di hai — aapko jaldi call back aa jayega."
 )
 
+_SAFE_MODE_SPEECH_BY_LANG: dict[str, str] = {
+    "en": (
+        "I'm really sorry, our clinic desk system is briefly busy right now. "
+        "I've sent your priority callback request straight to the desk, and someone will call you back shortly."
+    ),
+    "hi": (
+        "माफ़ कीजिए, अभी क्लिनिक का सिस्टम थोड़ा व्यस्त है। "
+        "मैंने आपकी प्रायोरिटी कॉलबैक रिक्वेस्ट डॉक्टर के डेस्क पर भेज दी है — आपको जल्दी ही कॉल आ जाएगा।"
+    ),
+    "hinglish": SAFE_MODE_CALLBACK_SPEECH,
+    "mr": (
+        "माफ करा, सध्या क्लिनिकची सिस्टिम थोडी व्यस्त आहे. "
+        "मी तुमची प्रायोरिटी कॉलबॅक विनंती डॉक्टरांच्या डेस्ककडे पाठवली आहे — तुम्हाला लवकरच कॉल येईल."
+    ),
+}
+
+
+def get_safe_mode_callback_speech(language: str = "en") -> str:
+    """Return a natural, native Tier-3 Safe-Mode callback line matched to caller language."""
+    norm = (language or "en").strip().lower()
+    if norm.startswith("mr"):
+        return _SAFE_MODE_SPEECH_BY_LANG["mr"]
+    if norm == "hi":
+        return _SAFE_MODE_SPEECH_BY_LANG["hi"]
+    if norm.startswith("hi") or norm == "hinglish":
+        return _SAFE_MODE_SPEECH_BY_LANG["hinglish"]
+    return _SAFE_MODE_SPEECH_BY_LANG["en"]
+
 
 def extract_status_code(error: str | Exception | None) -> int | None:
     """Extract numeric HTTP status code from provider exception or error string if available."""

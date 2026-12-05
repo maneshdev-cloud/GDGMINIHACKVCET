@@ -10,28 +10,42 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
+from livekit import rtc
 from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, cli, metrics
 from livekit.agents.llm.mcp import MCPServerHTTP, MCPToolOptions, MCPToolset
 from livekit.agents.llm.tool_context import ToolFlag
 from livekit.agents.metrics.usage import LLMModelUsage, STTModelUsage, TTSModelUsage
+from livekit.agents.voice import room_io
+from livekit.agents.voice.transcription import synchronizer as sync_mod
 
 from agent.concierge import (
     IDLE_NUDGE_FIRST_SECONDS,
     IDLE_NUDGE_SECOND_SECONDS,
     ClinicConcierge,
+    multilingual_hyphenate_word,
     prune_chat_context,
 )
 from agent.fallbacks import ProviderCircuitBreaker
 from agent.providers import (
+    apply_tts_language_routing,
     build_llm_chain,
     build_resilient_stt,
     build_resilient_tts,
     build_vad_and_turn_handling,
     load_fast_vad,
-    resolve_deepgram_tts_model,
     resolve_effective_providers,
 )
 from backend.nlu import detect_language
+
+
+def install_multilingual_transcript_hyphenator() -> None:
+    """Install Devanagari + English syllable estimator into LiveKit's TranscriptSynchronizer."""
+    kw = getattr(sync_mod.TranscriptSynchronizer.__init__, "__kwdefaults__", None)
+    if isinstance(kw, dict) and "hyphenate_word" in kw:
+        kw["hyphenate_word"] = multilingual_hyphenate_word
+
+
+install_multilingual_transcript_hyphenator()
 
 load_dotenv()
 
@@ -176,10 +190,12 @@ async def entrypoint(ctx: JobContext) -> None:
     mcp_url = os.getenv("MCP_URL", f"{backend_url}/mcp")
 
     session_token = f"room-{ctx.room.name}"
+    is_standby = False
     if ctx.job.metadata:
         try:
             meta = json.loads(ctx.job.metadata)
             session_token = meta.get("session_token") or session_token
+            is_standby = bool(meta.get("standby"))
         except Exception:
             pass
 
@@ -194,6 +210,16 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     tts_inst = build_resilient_tts(breaker, speech_provider=speech_provider)
     primary_llm_name, primary_llm_inst, fallback_llms = build_llm_chain(breaker, llm_provider=llm_provider)
+
+    # Prewarm TTS WebSocket & LLM HTTP connection pools during standby with zero billable tokens.
+    warmed_at = time.monotonic()
+    for warm_target in (tts_inst, primary_llm_inst):
+        prewarm_fn = getattr(warm_target, "prewarm", None)
+        if callable(prewarm_fn):
+            try:
+                prewarm_fn()
+            except Exception:
+                pass
     addendum = await _fetch_active_addendum(backend_url)
 
     mcp_toolset = MCPToolset(
@@ -231,13 +257,21 @@ async def entrypoint(ctx: JobContext) -> None:
         "prompt_cached_tokens": 0,
     }
 
-    def emit_telemetry(event_type: str, payload: dict[str, Any], turn_id: int) -> None:
+    def emit_telemetry(
+        event_type: str,
+        payload: dict[str, Any],
+        turn_id: int,
+        *,
+        publish_room: bool = True,
+    ) -> None:
         asyncio.create_task(
             _post_json(
                 f"{backend_url}/api/internal/session/{session_token}/event",
                 {"event_type": event_type, "payload": payload, "turn_id": turn_id},
             )
         )
+        if not publish_room:
+            return
         packet = json.dumps(
             {
                 "id": int(time.time() * 1000),
@@ -272,13 +306,15 @@ async def entrypoint(ctx: JobContext) -> None:
         fallback_llms=fallback_llms,
         on_safe_mode_fallback=_create_safe_mode_ticket,
         wait_until_caller_ready=ctx.wait_for_participant,
+        greeting_delay_seconds=0.0 if is_standby else 0.2,
+        standby=is_standby,
     )
     effective_turn_handling = {
         **turn_handling,
         "preemptive_generation": {
             **(turn_handling.get("preemptive_generation") or {}),
             "enabled": True,
-            "preemptive_tts": False,
+            "preemptive_tts": True,
         },
     }
     session = AgentSession(
@@ -288,8 +324,42 @@ async def entrypoint(ctx: JobContext) -> None:
         tts=tts_inst,
         turn_handling=effective_turn_handling,
         preemptive_generation=True,
+        aec_warmup_duration=0.4,
         max_tool_steps=5,
     )
+    room_options = room_io.RoomOptions(
+        audio_input=room_io.AudioInputOptions(pre_connect_audio=False),
+        audio_output=room_io.AudioOutputOptions(sample_rate=24000, num_channels=1),
+        text_output=room_io.TextOutputOptions(sync_transcription=True, transcription_speed_factor=1.0),
+    )
+
+    call_activated_ev = asyncio.Event()
+    room_disconnected_ev = asyncio.Event()
+    session_started = False
+    if not is_standby:
+        call_activated_ev.set()
+
+    def _wake_standby_call() -> None:
+        nonlocal call_started_at
+        if not call_activated_ev.is_set():
+            call_started_at = time.monotonic()
+            agent.standby = False
+            agent.greeting_delay_seconds = 0.0
+            call_activated_ev.set()
+        elif session_started and agent.standby:
+            agent.activate_call()
+
+    @ctx.room.on("disconnected")
+    def _on_room_disconnected(*_args: Any) -> None:
+        room_disconnected_ev.set()
+
+    @ctx.room.on("track_published")
+    @ctx.room.on("track_subscribed")
+    def _on_remote_track_activity(*args: Any) -> None:
+        # "track_published" emits (pub, participant); "track_subscribed" emits (track, pub, participant).
+        if is_standby and not call_activated_ev.is_set():
+            if any(getattr(item, "source", None) == rtc.TrackSource.SOURCE_MICROPHONE for item in args):
+                _wake_standby_call()
 
     if hasattr(stt_inst, "on"):
         try:
@@ -332,6 +402,9 @@ async def entrypoint(ctx: JobContext) -> None:
             data = json.loads(bytes(getattr(packet, "data", b"")).decode("utf-8"))
         except Exception:
             return
+        if data.get("type") == "call_activate":
+            _wake_standby_call()
+            return
         if data.get("type") == "call_hold":
             held = bool(data.get("on_hold"))
             agent.set_hold(held)
@@ -349,9 +422,10 @@ async def entrypoint(ctx: JobContext) -> None:
         if not txt or sel_id in seen_ui_inputs:
             return
         seen_ui_inputs.add(sel_id)
+        _wake_standby_call()
         agent.note_caller_activity()
         emit_telemetry("transcript", {"role": "user", "text": txt}, agent.turn_id)
-        if hasattr(session, "generate_reply"):
+        if session_started and hasattr(session, "generate_reply"):
             asyncio.create_task(session.generate_reply(user_input=txt))
 
     @session.on("metrics_collected")
@@ -445,13 +519,7 @@ async def entrypoint(ctx: JobContext) -> None:
         agent.caller_language = detected_lang
         if detected_lang != prev_lang:
             emit_telemetry("language_detected", {"language": detected_lang, "source": "stt"}, agent.turn_id)
-            if speech_provider == "deepgram" and hasattr(tts_inst, "update_options"):
-                target_model = resolve_deepgram_tts_model(detected_lang)
-                if target_model != resolve_deepgram_tts_model(prev_lang):
-                    try:
-                        tts_inst.update_options(model=target_model)
-                    except Exception:
-                        pass
+            apply_tts_language_routing(tts_inst, speech_provider, detected_lang)
 
         emit_telemetry(
             "transcript",
@@ -481,22 +549,36 @@ async def entrypoint(ctx: JobContext) -> None:
                     if item_lang != agent.caller_language:
                         agent.caller_language = item_lang
                         emit_telemetry("language_detected", {"language": item_lang, "source": "nlu"}, agent.turn_id)
+                        apply_tts_language_routing(tts_inst, speech_provider, item_lang)
                     seg_id = str(seg_id or last_final_stt_seg_id or f"usr-{agent.turn_id}-{int(time.time() * 1000)}")
                     last_final_stt_seg_id = None
+                    emit_telemetry(
+                        "transcript",
+                        {
+                            "role": "user",
+                            "text": text,
+                            "language": item_lang,
+                            "segment_id": seg_id,
+                            "final": True,
+                        },
+                        agent.turn_id,
+                    )
                 else:
                     item_lang = detect_language(text) if any("\u0900" <= ch <= "\u097f" for ch in text) else agent.caller_language
                     seg_id = str(seg_id or f"ast-{agent.turn_id}-{int(time.time() * 1000)}")
-                emit_telemetry(
-                    "transcript",
-                    {
-                        "role": item.role,
-                        "text": text,
-                        "language": item_lang,
-                        "segment_id": seg_id,
-                        "final": True,
-                    },
-                    agent.turn_id,
-                )
+                    # Persist assistant text to DB only; live UI receives audio-synchronized text strictly via lk.transcription.
+                    emit_telemetry(
+                        "transcript",
+                        {
+                            "role": "assistant",
+                            "text": text,
+                            "language": item_lang,
+                            "segment_id": seg_id,
+                            "final": True,
+                        },
+                        agent.turn_id,
+                        publish_room=False,
+                    )
             if item.role == "assistant" and len(agent.chat_ctx.items) > 10:
                 # Prune persisted agent context right after assistant turn so next preemptive_generation matches cleanly.
                 asyncio.create_task(
@@ -629,12 +711,7 @@ async def entrypoint(ctx: JobContext) -> None:
                     {"reason": "stuck_tool_timeout", "idempotency_key": same_key},
                     agent.turn_id,
                 )
-                is_hi = agent.caller_language in ("hi", "hinglish")
-                honest_line = (
-                    "Maaf kijiye, abhi clinic system jawab nahi de raha hai. Kripya thodi der baad dubara koshish karein ya reception par call karein."
-                    if is_hi
-                    else "I'm sorry, the clinic system is not responding right now. Please try again in a moment or contact our reception desk directly."
-                )
+                honest_line = agent._honest_slow_error_sentence()
                 if not agent.on_hold:
                     try:
                         session.say(honest_line, add_to_chat_ctx=False, allow_interruptions=True)
@@ -647,7 +724,7 @@ async def entrypoint(ctx: JobContext) -> None:
             await asyncio.sleep(0.5)
             if watcher_closed:
                 continue
-            if agent.on_hold:
+            if agent.standby or agent.on_hold:
                 agent.last_caller_activity_at = time.monotonic()
                 continue
             if user_is_speaking or agent.agent_is_speaking or agent.last_tool_started_at is not None:
@@ -692,7 +769,8 @@ async def entrypoint(ctx: JobContext) -> None:
         for task in (watcher_task, idle_watcher_task):
             if not task.done():
                 task.cancel()
-        await _flush_final_usage()
+        if session_started or len(latencies_ms) > 0:
+            await _flush_final_usage()
 
     @session.on("close")
     def _on_close(_ev: Any) -> None:
@@ -702,10 +780,64 @@ async def entrypoint(ctx: JobContext) -> None:
         for task in (watcher_task, idle_watcher_task):
             if not task.done():
                 task.cancel()
-        asyncio.create_task(_flush_final_usage())
+        if session_started or len(latencies_ms) > 0:
+            asyncio.create_task(_flush_final_usage())
 
     ctx.add_shutdown_callback(_shutdown_cleanup)
-    await session.start(agent=agent, room=ctx.room)
+
+    if is_standby:
+        for remote_p in ctx.room.remote_participants.values():
+            for pub in remote_p.track_publications.values():
+                if getattr(pub, "source", None) == rtc.TrackSource.SOURCE_MICROPHONE:
+                    _wake_standby_call()
+                    break
+            if call_activated_ev.is_set():
+                break
+
+    if is_standby and not call_activated_ev.is_set():
+        activate_wait = asyncio.create_task(call_activated_ev.wait())
+        disconnect_wait = asyncio.create_task(room_disconnected_ev.wait())
+        try:
+            done, pending = await asyncio.wait(
+                [activate_wait, disconnect_wait],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if disconnect_wait in done and not call_activated_ev.is_set():
+                watcher_closed = True
+                for task in (watcher_task, idle_watcher_task):
+                    if not task.done():
+                        task.cancel()
+                return
+        except asyncio.CancelledError:
+            watcher_closed = True
+            for task in (watcher_task, idle_watcher_task):
+                if not task.done():
+                    task.cancel()
+            return
+
+    # Wake from standby: refresh pooled TTS WebSockets (e.g. Deepgram TTSv2) if standby waited >45s so first utterance never stalls.
+    if is_standby and (time.monotonic() - warmed_at) > 45.0:
+        tts_targets = [tts_inst, *getattr(tts_inst, "_tts", [])]
+        for target in tts_targets:
+            pool = getattr(target, "_pool", None)
+            if pool is not None and callable(getattr(pool, "invalidate", None)):
+                try:
+                    pool.invalidate()
+                except Exception:
+                    pass
+            prewarm_fn = getattr(target, "prewarm", None)
+            if callable(prewarm_fn):
+                try:
+                    prewarm_fn()
+                except Exception:
+                    pass
+
+    session_started = True
+    call_started_at = time.monotonic()
+    agent.last_caller_activity_at = call_started_at
+    await session.start(agent=agent, room=ctx.room, room_options=room_options)
 
 
 if __name__ == "__main__":

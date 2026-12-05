@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
-  BarVisualizer,
   useAudioPlayback,
   useConnectionState,
   useMaybeRoomContext,
@@ -64,6 +63,9 @@ export interface CallEndedSummaryData {
 
 interface CallerProps {
   connected: boolean;
+  roomPreconnected?: boolean;
+  hasRoomContext?: boolean;
+  livekitConfigured?: boolean;
   startingCall?: boolean;
   roomName: string | null;
   sessionToken?: string | null;
@@ -193,11 +195,13 @@ function mergeTranscriptEntries({
   polledEvents,
   typedEntries,
   preferStreamDedup,
+  ignorePolledAssistantTranscripts = false,
 }: {
   baseEntries: TranscriptEntry[];
   polledEvents: CallEventItem[];
   typedEntries: Array<{ key: string; text: string; timestampMs: number }>;
   preferStreamDedup: boolean;
+  ignorePolledAssistantTranscripts?: boolean;
 }): TranscriptEntry[] {
   const merged: TranscriptEntry[] = [...baseEntries];
   const segIndexByKey = new Map<string, number>();
@@ -238,6 +242,9 @@ function mergeTranscriptEntries({
     if (!text) continue;
 
     const speaker: "caller" | "agent" = ev.payload?.role === "assistant" ? "agent" : "caller";
+    if (ignorePolledAssistantTranscripts && speaker === "agent") {
+      continue;
+    }
     const normText = normalizeTranscriptText(text);
     const segRaw = ev.payload?.segment_id;
     const segId = typeof segRaw === "string" && segRaw.trim() ? segRaw.trim() : null;
@@ -1014,7 +1021,7 @@ function DoctorSelectionCardsDeck({
   );
 }
 
-function TranscriptFeed({
+const TranscriptFeed = memo(function TranscriptFeed({
   entries,
   emptyTitle,
   emptySubtitle,
@@ -1237,12 +1244,14 @@ function TranscriptFeed({
       )}
     </div>
   );
-}
+});
 
 export function Caller(props: CallerProps) {
   const [isMobile, setIsMobile] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 768 : false));
   const [simTyped, setSimTyped] = useState<Array<{ key: string; text: string; timestampMs: number }>>([]);
   const [simSelectedDecks, setSimSelectedDecks] = useState<Record<string, string>>({});
+  const isWarmConnected = Boolean(props.roomPreconnected);
+  const voiceUnavailable = props.livekitConfigured === false;
 
   useEffect(() => {
     if (props.polledEvents.length === 0 && props.preservedTranscripts.length === 0) {
@@ -1334,7 +1343,7 @@ export function Caller(props: CallerProps) {
     }
   };
 
-  if (!props.connected) {
+  if (!props.connected || !props.hasRoomContext) {
     const hasEvents = props.polledEvents.length > 0;
     const maxTurnId = props.polledEvents.reduce((m, ev) => (ev.turn_id > m ? ev.turn_id : m), -1);
     const turnEvs = props.polledEvents.filter((ev) => ev.turn_id === maxTurnId);
@@ -1362,21 +1371,23 @@ export function Caller(props: CallerProps) {
       : hasEvents && simAgentState !== "idle"
         ? derivePillState(simAgentState, props.polledEvents, true)
         : {
-            label: "Ready",
+            label: voiceUnavailable ? "Offline" : "Ready",
             colors: IDLE_OBSIDIAN_TEAL,
             speed: 0.35,
             active: true,
             dots: false,
             shimmer: false,
-            ariaLabel: "VeriDesk ready",
+            ariaLabel: voiceUnavailable ? "Voice server offline fallback mode" : "VeriDesk ready",
           };
 
     const startBlockedByInsecure = props.mediaIssue?.kind === "insecure";
     const startButtonLabel = props.startingCall
       ? "Connecting…"
-      : props.preservedTranscripts.length > 0
-        ? "Reconnect Call"
-        : "Start Voice Call";
+      : voiceUnavailable
+        ? "Retry Voice Connection"
+        : props.preservedTranscripts.length > 0
+          ? "Reconnect Call"
+          : "Start Voice Call";
     const telemetryPulseKey = hasEvents ? `${props.polledEvents.length}:${rawSimState}` : "";
 
     return (
@@ -1397,7 +1408,15 @@ export function Caller(props: CallerProps) {
                     Verified: {props.verifiedPatientName ?? props.verifiedPatientId}
                   </span>
                 ) : (
-                  <span>{hasEvents ? "Zero-token sync active" : "Voice Reception · Vasai West"}</span>
+                  <span>
+                    {hasEvents
+                      ? "Zero-token sync active"
+                      : voiceUnavailable
+                        ? "Offline fallback · Voice server not configured"
+                        : isWarmConnected
+                          ? "Voice link ready · Instant start"
+                          : "Voice Reception · Vasai West"}
+                  </span>
                 )}
               </div>
             </div>
@@ -1435,6 +1454,24 @@ export function Caller(props: CallerProps) {
 
         <MobileStatusStrip summary={props.mobileStatusSummary} onOpen={props.onOpenMobileProof} />
 
+        {voiceUnavailable && (
+          <div
+            className="media-recovery-card amber"
+            role="status"
+            aria-live="polite"
+            data-testid="livekit-fallback-banner"
+          >
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0 }}>
+              <Wifi size={16} color="#fbbf24" style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
+              <div style={{ fontSize: 12.5, color: "#fde68a", lineHeight: 1.45 }}>
+                <strong>Offline Fallback Mode:</strong> LiveKit WebRTC is not configured on this server (add{" "}
+                <code>LIVEKIT_URL</code>, <code>LIVEKIT_API_KEY</code>, and <code>LIVEKIT_API_SECRET</code> in{" "}
+                <code>.env</code>). Clinic lookups and zero-token simulation remain available.
+              </div>
+            </div>
+          </div>
+        )}
+
         {props.mediaIssue && (
           <MediaIssueBanner
             issue={props.mediaIssue}
@@ -1455,8 +1492,12 @@ export function Caller(props: CallerProps) {
 
         <TranscriptFeed
           entries={simTranscripts}
-          emptyTitle="Ready for your voice call"
-          emptySubtitle="Tap Start Voice Call below to speak in English, Hindi, Hinglish, or Marathi. Verified booking details appear live alongside your conversation."
+          emptyTitle={voiceUnavailable ? "Offline fallback mode active" : "Ready for your voice call"}
+          emptySubtitle={
+            voiceUnavailable
+              ? "LiveKit WebRTC credentials are not configured in .env. Add credentials to enable live audio, or run a zero-token simulation session against this desk."
+              : "Tap Start Voice Call below to speak in English, Hindi, Hinglish, or Marathi. Verified booking details appear live alongside your conversation."
+          }
           doctors={props.doctors ?? []}
           polledEvents={props.polledEvents}
           selectedDecks={simSelectedDecks}
@@ -1536,12 +1577,13 @@ function ConnectedCaller({
     >
   >({});
   const [localMicStreamTrack, setLocalMicStreamTrack] = useState<MediaStreamTrack | null>(null);
-  const [audioEnergy, setAudioEnergy] = useState(0);
   const [seedTranscripts] = useState<TranscriptEntry[]>(() => preservedTranscripts);
 
   const segTimestampsRef = useRef<Map<string, number>>(new Map());
   const prevStateRef = useRef<string>(state);
   const turnEndAtRef = useRef<number | null>(null);
+  const activatedSignalRoomRef = useRef<string | null>(null);
+  const micEnsureInFlightRef = useRef<Promise<void> | null>(null);
 
   const applyRemoteAudioHold = (held: boolean) => {
     const targetVolume = held ? 0 : 1;
@@ -1592,12 +1634,93 @@ function ConnectedCaller({
     connectionState === ConnectionState.Reconnecting ||
     connectionState === ConnectionState.SignalReconnecting;
 
+  const readLiveMicStreamTrack = (): MediaStreamTrack | null => {
+    if (!room) return null;
+    const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+    const mediaTrack = pub?.track?.mediaStreamTrack ?? null;
+    return mediaTrack && mediaTrack.readyState === "live" && !pub?.isMuted ? mediaTrack : null;
+  };
+
   useEffect(() => {
     if (!room || connectionState !== ConnectionState.Connected) return;
     void room.startAudio().catch(() => {
       // Autoplay blocked -> !canPlayAudio renders the 1-tap unmute banner
     });
-  }, [room, connectionState, audioTrack]);
+    const roomKey = room.name || "active";
+    if (activatedSignalRoomRef.current !== roomKey) {
+      activatedSignalRoomRef.current = roomKey;
+      try {
+        const packet = new TextEncoder().encode(JSON.stringify({ type: "call_activate" }));
+        void room.localParticipant.publishData(packet, { topic: "veridesk.control", reliable: true }).catch(() => {});
+      } catch {
+        // Non-blocking fallback handled cleanly by track publication
+      }
+    }
+
+    const onRemoteJoin = () => {
+      try {
+        const packet = new TextEncoder().encode(JSON.stringify({ type: "call_activate" }));
+        void room.localParticipant.publishData(packet, { topic: "veridesk.control", reliable: true }).catch(() => {});
+      } catch {
+        // Ignore if disconnecting
+      }
+    };
+    room.on(RoomEvent.ParticipantConnected, onRemoteJoin);
+    return () => {
+      room.off(RoomEvent.ParticipantConnected, onRemoteJoin);
+    };
+  }, [room, connectionState]);
+
+  useEffect(() => {
+    if (!room || connectionState !== ConnectionState.Connected || isOnHold || isMuted) return;
+    let disposed = false;
+
+    const ensureMicPublished = async () => {
+      if (disposed || isOnHold || isMuted) return;
+      const existingLive = readLiveMicStreamTrack();
+      if (existingLive) {
+        setLocalMicStreamTrack(existingLive);
+        return;
+      }
+      if (!micEnsureInFlightRef.current) {
+        let run: Promise<void> | null = null;
+        run = (async () => {
+          try {
+            await room.localParticipant.setMicrophoneEnabled(true, VOICE_AUDIO_CAPTURE_OPTIONS);
+            if (!disposed) {
+              setLocalMicStreamTrack(readLiveMicStreamTrack());
+              onMediaIssue(null);
+            }
+          } catch (err) {
+            if (!disposed) {
+              onMediaIssue(classifyMediaError(err));
+            }
+          } finally {
+            if (run && micEnsureInFlightRef.current === run) {
+              micEnsureInFlightRef.current = null;
+            }
+          }
+        })();
+        micEnsureInFlightRef.current = run;
+      }
+      await micEnsureInFlightRef.current;
+    };
+
+    void ensureMicPublished();
+    const retryA = window.setTimeout(() => {
+      if (!disposed && !readLiveMicStreamTrack()) void ensureMicPublished();
+    }, 450);
+    const retryB = window.setTimeout(() => {
+      if (!disposed && !readLiveMicStreamTrack()) void ensureMicPublished();
+    }, 1500);
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(retryA);
+      window.clearTimeout(retryB);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room, connectionState, isOnHold, isMuted]);
 
   useEffect(() => {
     if (!room) return;
@@ -1653,9 +1776,7 @@ function ConnectedCaller({
       });
     };
     const syncLocalMicTrack = () => {
-      const pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
-      const mediaTrack = pub?.track?.mediaStreamTrack ?? null;
-      setLocalMicStreamTrack(mediaTrack && mediaTrack.readyState === "live" ? mediaTrack : null);
+      setLocalMicStreamTrack(readLiveMicStreamTrack());
     };
 
     syncLocalMicTrack();
@@ -1664,12 +1785,18 @@ function ConnectedCaller({
     room.on(RoomEvent.TranscriptionReceived, onTranscription);
     room.on(RoomEvent.LocalTrackPublished, syncLocalMicTrack);
     room.on(RoomEvent.LocalTrackUnpublished, syncLocalMicTrack);
+    room.on(RoomEvent.TrackMuted, syncLocalMicTrack);
+    room.on(RoomEvent.TrackUnmuted, syncLocalMicTrack);
+    room.on(RoomEvent.ConnectionStateChanged, syncLocalMicTrack);
     return () => {
       room.off(RoomEvent.DataReceived, onData);
       room.off(RoomEvent.MediaDevicesError, onDevicesErr);
       room.off(RoomEvent.TranscriptionReceived, onTranscription);
       room.off(RoomEvent.LocalTrackPublished, syncLocalMicTrack);
       room.off(RoomEvent.LocalTrackUnpublished, syncLocalMicTrack);
+      room.off(RoomEvent.TrackMuted, syncLocalMicTrack);
+      room.off(RoomEvent.TrackUnmuted, syncLocalMicTrack);
+      room.off(RoomEvent.ConnectionStateChanged, syncLocalMicTrack);
     };
   }, [room, onDataEvent, onMediaIssue]);
 
@@ -1868,7 +1995,7 @@ function ConnectedCaller({
     }
   };
 
-  const transcriptEntries = useMemo<TranscriptEntry[]>(() => {
+  const rawTranscriptEntries = useMemo<TranscriptEntry[]>(() => {
     const streamMap = new Map<string, TranscriptEntry>();
 
     for (const seg of Object.values(liveSegments)) {
@@ -1925,15 +2052,19 @@ function ConnectedCaller({
       polledEvents,
       typedEntries: localTyped,
       preferStreamDedup: true,
+      ignorePolledAssistantTranscripts: true,
     });
   }, [seedTranscripts, liveSegments, transcriptions, polledEvents, localTyped]);
+
+  // LiveKit TranscriptSynchronizer (sync_transcription=True) already gates & paces word-by-word text with audio playback.
+  const transcriptEntries = rawTranscriptEntries;
 
   useEffect(() => {
     onSnapshotTranscripts(transcriptEntries);
   }, [transcriptEntries, onSnapshotTranscripts]);
 
   const pillState = derivePillState(state, polledEvents, Boolean(audioTrack), isReconnecting, isOnHold);
-  const micMutedForWave = isMuted || isOnHold || !micToggle.enabled;
+  const micMutedForWave = isMuted || isOnHold || (!localMicStreamTrack && !micToggle.enabled);
   const remoteAgentStreamTrack = audioTrack?.publication?.track?.mediaStreamTrack ?? null;
   const telemetryPulseKey = `${polledEvents.length}:${state}`;
   const showAudioUnlockBanner =
@@ -2017,7 +2148,7 @@ function ConnectedCaller({
               active={pillState.active}
               dots={pillState.dots}
               shimmer={pillState.shimmer}
-              energy={audioEnergy}
+              energy={isOnHold ? 0 : state === "speaking" ? 0.56 : state === "thinking" ? 0.36 : 0.08}
               aria-label={pillState.ariaLabel}
             />
           </div>
@@ -2124,7 +2255,6 @@ function ConnectedCaller({
           localStreamTrack={localMicStreamTrack}
           remoteStreamTrack={remoteAgentStreamTrack}
           micMuted={micMutedForWave}
-          onEnergyChange={setAudioEnergy}
         />
       </div>
 
@@ -2146,8 +2276,14 @@ function ConnectedCaller({
               <span style={{ color: "#fde68a", fontSize: 12.5 }}>Paused · Call on hold</span>
             ) : isMuted ? (
               <span style={{ color: "#fecaca", fontSize: 12.5 }}>Mic muted · Agent audio live</span>
+            ) : !localMicStreamTrack ? (
+              <span style={{ color: "#fde68a", fontSize: 12.5, fontWeight: 550 }}>
+                {connectionState === ConnectionState.Connected ? "Activating mic…" : "Connecting…"}
+              </span>
             ) : audioTrack ? (
-              <BarVisualizer state={state} barCount={10} trackRef={audioTrack} style={{ height: 26, width: "100%" }} />
+              <span style={{ color: "var(--verdigris-400)", fontSize: 12.5, fontWeight: 550 }}>
+                {state === "speaking" ? "VeriDesk speaking…" : state === "thinking" ? "Checking records…" : "Listening live"}
+              </span>
             ) : (
               <span style={{ color: "var(--ink-muted)", fontSize: 12.5 }}>Connecting…</span>
             )}

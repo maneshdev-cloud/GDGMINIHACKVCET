@@ -1,6 +1,3 @@
-import { useRef } from "react";
-import { useGSAP } from "@gsap/react";
-import { gsap } from "gsap";
 import { BarChart3, Clock, ShieldCheck } from "lucide-react";
 import type { CallEventItem, LatencyWaterfall, OverviewResponse, SessionDetail } from "../App.tsx";
 
@@ -21,7 +18,6 @@ function percentile(values: number[], p: number): number | null {
 const TARGET_TURN_MS = 2000;
 
 export function MetricsPanel({ sessionDetail, events, overview, clientLatencies }: MetricsPanelProps) {
-  const containerRef = useRef<HTMLElement>(null);
   const metrics = overview?.metrics;
   const clientP50 = percentile(clientLatencies, 50);
   const clientP95 = percentile(clientLatencies, 95);
@@ -60,23 +56,8 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
     ...stages.map((s) => Number(s.value ?? 0)),
   );
 
-  useGSAP(
-    () => {
-      const mm = gsap.matchMedia();
-      mm.add("(prefers-reduced-motion: no-preference)", () => {
-        gsap.fromTo(
-          ".waterfall-fill",
-          { scaleX: 0 },
-          { scaleX: 1, duration: 0.45, stagger: 0.05, ease: "power2.out", transformOrigin: "left center" },
-        );
-      });
-      return () => mm.revert();
-    },
-    { scope: containerRef, dependencies: [latestTiming, latestClientAudio] },
-  );
-
   return (
-    <section ref={containerRef} className="panel-surface" aria-labelledby="metrics-heading">
+    <section className="panel-surface" aria-labelledby="metrics-heading">
       <div className="panel-header">
         <div>
           <h2 id="metrics-heading" className="panel-title">

@@ -559,17 +559,60 @@ def _mint_token(room_name: str, identity: str, name: str, dispatch_session_token
     )
     if dispatch_session_token:
         agent_name = os.getenv("VERIDESK_AGENT_NAME", "veridesk-concierge")
+        meta_payload: dict[str, Any] = {"session_token": dispatch_session_token}
         builder = builder.with_room_config(
             lk_api.RoomConfiguration(
                 agents=[
                     lk_api.RoomAgentDispatch(
                         agent_name=agent_name,
-                        metadata=json.dumps({"session_token": dispatch_session_token}),
+                        metadata=json.dumps(meta_payload),
                     )
                 ]
             )
         )
     return builder.to_jwt()
+
+
+def _mint_call_token(
+    room_name: str,
+    identity: str,
+    name: str,
+    dispatch_session_token: str,
+    *,
+    standby: bool = False,
+) -> str:
+    _, key, secret = _livekit_env()
+    agent_name = os.getenv("VERIDESK_AGENT_NAME", "veridesk-concierge")
+    return (
+        lk_api.AccessToken(key, secret)
+        .with_identity(identity)
+        .with_name(name)
+        .with_grants(
+            lk_api.VideoGrants(
+                room_join=True,
+                room=room_name,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+            )
+        )
+        .with_room_config(
+            lk_api.RoomConfiguration(
+                agents=[
+                    lk_api.RoomAgentDispatch(
+                        agent_name=agent_name,
+                        metadata=json.dumps(
+                            {
+                                "session_token": dispatch_session_token,
+                                "standby": bool(standby),
+                            }
+                        ),
+                    )
+                ]
+            )
+        )
+        .to_jwt()
+    )
 
 
 # ----------------------------------------------------------------------
@@ -584,15 +627,18 @@ def health() -> dict[str, Any]:
 
 
 @app.post("/api/call/start")
-def start_call(dry_run: bool = False) -> dict[str, Any]:
+def start_call(dry_run: bool = False, standby: bool = False) -> dict[str, Any]:
     session_token = f"sess-{uuid.uuid4().hex[:10]}"
     room_name = f"veridesk-{uuid.uuid4().hex[:8]}"
     status = get_provider_status()
+    if standby:
+        clinic.prune_stale_standby_sessions()
     clinic.register_session(
         session_token=session_token,
         room_name=room_name,
         speech_provider=status["speech_provider"],
         llm_provider=status["llm_provider"],
+        status="STANDBY" if standby else "ACTIVE",
     )
     call_secret = clinic.issue_call_secret(session_token, require_secret=not dry_run)
     url, _, _ = _livekit_env()
@@ -604,6 +650,7 @@ def start_call(dry_run: bool = False) -> dict[str, Any]:
             "url": None,
             "token": None,
             "zero_token": dry_run,
+            "standby": standby,
             "warning": (
                 None
                 if dry_run
@@ -611,11 +658,12 @@ def start_call(dry_run: bool = False) -> dict[str, Any]:
             ),
         }
 
-    token = _mint_token(
+    token = _mint_call_token(
         room_name=room_name,
         identity=f"caller-{session_token[-6:]}",
         name="WebRTC Caller",
         dispatch_session_token=session_token,
+        standby=standby,
     )
     return {
         "session_token": session_token,
@@ -623,7 +671,22 @@ def start_call(dry_run: bool = False) -> dict[str, Any]:
         "room_name": room_name,
         "url": url,
         "token": token,
+        "standby": standby,
     }
+
+
+@app.post("/api/call/{session_token}/activate")
+def activate_call(
+    session_token: str,
+    x_operator_key: str | None = Header(default=None, alias="X-Operator-Key"),
+    x_call_secret: str | None = Header(default=None, alias="X-Call-Secret"),
+) -> dict[str, Any]:
+    if not _authorize_session_read(session_token, x_operator_key, x_call_secret, strict_secret=True):
+        raise HTTPException(status_code=401, detail="Active session capability required.")
+    res = clinic.activate_session(session_token)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail="Session not found")
+    return res
 
 
 def _is_valid_operator_key(x_operator_key: str | None) -> bool:
@@ -724,7 +787,9 @@ def overview(
 ) -> dict[str, Any]:
     is_operator = _is_valid_operator_key(x_operator_key)
     with db_lock(conn):
-        sessions = conn.execute("SELECT * FROM call_sessions ORDER BY created_at DESC").fetchall()
+        sessions = conn.execute(
+            "SELECT * FROM call_sessions WHERE status != 'STANDBY' ORDER BY created_at DESC"
+        ).fetchall()
         lat_rows = conn.execute(
             "SELECT payload_json FROM call_events WHERE event_type = 'latency' ORDER BY id ASC"
         ).fetchall()
@@ -1048,6 +1113,7 @@ def rollback_improvement(proposal_id: str) -> dict[str, Any]:
 @app.post("/api/internal/session/{session_token}/event", dependencies=[Depends(require_operator_key)])
 def ingest_event(session_token: str, body: EventIngest) -> dict[str, bool]:
     clinic.register_session(session_token=session_token, room_name="worker-room")
+    clinic.activate_session(session_token)
     log_call_event(conn, session_token, body.event_type, body.payload, turn_id=body.turn_id)
     return {"ok": True}
 
@@ -1055,6 +1121,7 @@ def ingest_event(session_token: str, body: EventIngest) -> dict[str, bool]:
 @app.post("/api/internal/session/{session_token}/usage", dependencies=[Depends(require_operator_key)])
 def ingest_usage(session_token: str, body: UsageIngest) -> dict[str, bool]:
     clinic.register_session(session_token=session_token, room_name="worker-room")
+    clinic.activate_session(session_token)
     with immediate_tx(conn):
         if body.final:
             conn.execute(

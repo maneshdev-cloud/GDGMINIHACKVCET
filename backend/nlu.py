@@ -11,10 +11,19 @@ HINDI_DEVANAGARI_MAP: list[tuple[str, str]] = [
     ("अपॉइंटमेंट", "appointment"),
     ("बुक करना", "book appointment"),
     ("बुक कर दो", "book confirm yes"),
+    ("बुक करायची आहे", "book appointment"),
+    ("बुक करायचे आहे", "book appointment"),
+    ("बुक करायचं आहे", "book appointment"),
+    ("बुक करा", "book confirm yes"),
     ("बुक", "book"),
     ("रीशेड्यूल", "reschedule"),
     ("बदलना", "reschedule"),
+    ("बदलायची आहे", "reschedule"),
+    ("बदलायचे आहे", "reschedule"),
+    ("बदला", "reschedule"),
     ("रद्द करना", "cancel appointment"),
+    ("रद्द करायची आहे", "cancel appointment"),
+    ("रद्द करा", "cancel"),
     ("रद्द", "cancel"),
     ("कैंसल", "cancel"),
     ("स्लॉट", "slot"),
@@ -28,16 +37,22 @@ HINDI_DEVANAGARI_MAP: list[tuple[str, str]] = [
     ("नायर", "nair"),
     ("प्रिया", "priya"),
     ("दांत", "dental teeth cleaning"),
+    ("दात", "dental teeth cleaning"),
     ("सफाई", "cleaning"),
     ("खून की जांच", "blood panel diagnostic"),
     ("खून", "blood"),
+    ("रक्त तपासणी", "blood panel diagnostic"),
+    ("रक्त", "blood"),
     ("ब्लड टेस्ट", "blood panel test"),
     ("ब्लड", "blood"),
     ("टेस्ट", "test panel"),
+    ("तपासणी", "panel diagnostic"),
     ("जांच", "panel diagnostic"),
     ("रिपोर्ट", "report"),
     ("फीस", "fee fees rs cost"),
     ("कितने पैसे", "fee fees rs cost"),
+    ("किती रुपये", "fee fees rs cost"),
+    ("किती", "fee cost how_much"),
     ("पैसे", "payment fee"),
     ("भुगतान", "payment"),
     ("यूपीआई", "upi"),
@@ -45,6 +60,8 @@ HINDI_DEVANAGARI_MAP: list[tuple[str, str]] = [
     ("कैश", "cash"),
     ("बीमा", "insurance tpa cashless"),
     ("समय", "hours opening time"),
+    ("वेळ", "hours opening time"),
+    ("वेळा", "hours opening time slots"),
     ("टाइम", "hours time"),
     ("खुलता", "open hours"),
     ("खुला", "open hours"),
@@ -58,43 +75,71 @@ HINDI_DEVANAGARI_MAP: list[tuple[str, str]] = [
     ("शनिवार", "saturday"),
     ("आज", "today"),
     ("कल", "tomorrow"),
+    ("उद्या", "tomorrow udya"),
     ("परसों", "day_after_tomorrow"),
+    ("परवा", "day_after_tomorrow parva"),
     ("सुबह", "morning"),
+    ("सकाळी", "morning sakali"),
     ("दोपहर", "afternoon"),
+    ("दुपारी", "afternoon dupari"),
     ("शाम", "evening"),
+    ("संध्याकाळी", "evening sandhyakali"),
     ("बजे", "baje"),
+    ("वाजता", "baje"),
     ("साढ़े चार", "4:30 pm"),
     ("साढे चार", "4:30 pm"),
+    ("साडेचार", "4:30 pm"),
     ("ग्यारह", "11"),
+    ("अकरा", "11"),
     ("दस", "10"),
+    ("दहा", "10"),
     ("दो", "2"),
+    ("दोन", "2"),
     ("पता", "address location"),
+    ("पत्ता", "address location"),
     ("पार्किंग", "parking"),
     ("कहाँ", "where location address"),
     ("कहां", "where location address"),
+    ("कुठे", "where location address"),
     ("खाली पेट", "fasting empty stomach"),
+    ("उपाशी पोटी", "fasting empty stomach"),
     ("खाना", "fasting food eat"),
+    ("जेवण", "fasting food eat"),
     ("पानी", "water plain"),
+    ("पाणी", "water plain"),
     ("चाय", "tea"),
+    ("चहा", "tea"),
     ("कॉफी", "coffee"),
     ("दूध", "milk"),
     ("दवाई", "dawai medicine prescribe"),
     ("दवा", "dawai medicine prescribe"),
+    ("औषध", "dawai medicine prescribe"),
     ("गोली", "goli tablet medicine prescribe"),
+    ("गोळी", "goli tablet medicine prescribe"),
     ("सिरदर्द", "headache"),
+    ("डोकेदुखी", "headache"),
     ("बुखार", "fever"),
+    ("ताप", "fever"),
     ("इमरजेंसी", "emergency 108"),
+    ("तातडी", "emergency 108"),
     ("रिसेप्शन", "reception human operator"),
+    ("डेस्क", "reception human operator"),
     ("इंसान", "human operator"),
     ("पिन", "pin"),
     ("फोन", "phone"),
     ("हाँ", "yes confirm"),
     ("हां", "yes confirm"),
+    ("होय", "yes confirm"),
+    ("नक्कीच", "yes confirm"),
+    ("नक्की", "yes confirm"),
     ("कन्फर्म", "confirm yes"),
     ("जी हाँ", "yes confirm"),
     ("कर दो", "confirm yes"),
-    ("नहीं", "no cancel_abort"),
+    ("नाही", "no cancel_abort"),
+    ("नको", "no cancel_abort"),
+    ("राहू द्या", "no cancel_abort"),
     ("मत", "dont cancel_abort"),
+    ("थांबा", "wait"),
     ("रुकिए", "wait"),
     ("१०", "10"),
     ("११", "11"),
@@ -318,26 +363,27 @@ WEEKDAYS = {
 CONFIRM_WORDS_RE = re.compile(
     r"\b(?:"
     r"yes|yeah|yep|yup|confirm|confirmed|go\s+ahead|proceed|book\s+it|do\s+it|sure|"
-    r"haan|haanji|hanji|ha|ji\s+haan|theek\s+hai|thik\s+hai|bilkul|pakka|kar\s+do|"
-    r"book\s+kar\s+do|cancel\s+kar\s+do|reschedule\s+kar\s+do|ok\s+confirm|please\s+confirm"
+    r"haan|haanji|hanji|ha|ho|hoy|nakki|nakkich|ji\s+haan|theek\s+hai|thik\s+hai|bilkul|pakka|kar\s+do|kara|"
+    r"book\s+kar\s+do|book\s+kara|cancel\s+kar\s+do|reschedule\s+kar\s+do|ok\s+confirm|please\s+confirm"
     r")\b",
     re.IGNORECASE,
 )
 
 AMBIGUOUS_OR_NEG_RE = re.compile(
     r"\b(?:"
-    r"mm+[\s\-]*hmm+|uh[\s\-]*huh|maybe|not\s+sure|wait|hold\s+on|ruko|rukho|sochna|"
-    r"no|nope|nah|nahi|mat\s+karo|cancel_abort|don['’]?t|nevermind|never\s+mind"
+    r"mm+[\s\-]*hmm+|uh[\s\-]*huh|maybe|not\s+sure|wait|hold\s+on|ruko|rukho|thamba|sochna|"
+    r"no|nope|nah|nahi|nako|rahu\s+dya|mat\s+karo|cancel_abort|don['’]?t|nevermind|never\s+mind"
     r")\b",
     re.IGNORECASE,
 )
 
 
 def normalize_multilingual_text(text: str) -> str:
-    """Transliterate common Hindi Devanagari terms into ASCII tokens while preserving English/digits."""
+    """Transliterate common Hindi & Marathi Devanagari terms into ASCII tokens while preserving English/digits."""
     out = (text or "").strip()
     if not out:
         return ""
+    out = re.sub(r"(?<![\u0900-\u097f])हो(?![\u0900-\u097f])", " yes confirm ", out)
     for src, dst in HINDI_DEVANAGARI_MAP:
         if src in out:
             out = out.replace(src, f" {dst} ")
@@ -438,19 +484,19 @@ def parse_time_code(text: str) -> str | None:
     norm = normalize_multilingual_text(text).lower()
 
     # Exact 4:30 / 16:30 forms
-    if re.search(r"\b(?:4[:.\s]?30\s*(?:pm|baje)?|16[:.]?30|saade\s*chaar)\b", norm):
+    if re.search(r"\b(?:4[:.\s]?30\s*(?:pm|baje|vajta)?|16[:.]?30|saade\s*chaar|sade\s*char)\b", norm):
         return "1630"
-    if re.search(r"\b(?:14[:.]?00|2(?::00)?\s*(?:pm)|dopahar\s*2|do\s+baje)\b", norm):
+    if re.search(r"\b(?:14[:.]?00|2(?::00)?\s*(?:pm)|(?:dopahar|dupari)\s*2|do\s+baje|don\s+vajta)\b", norm):
         return "1400"
-    if re.search(r"\b(?:2(?::00)?\s*(?:baje))\b", norm) and "12" not in norm:
+    if re.search(r"\b(?:2(?::00)?\s*(?:baje|vajta))\b", norm) and "12" not in norm:
         return "1400"
-    if re.search(r"\b(?:11[:.]?00|11\s*(?:am|baje)|subah\s*11|gyarah\s*baje)\b", norm):
+    if re.search(r"\b(?:11[:.]?00|11\s*(?:am|baje|vajta)|(?:subah|sakali)\s*11|gyarah\s*baje|akra\s*vajta)\b", norm):
         return "1100"
-    if re.search(r"\b(?:10[:.]?00|10\s*(?:am|baje)|subah\s*10|das\s*baje)\b", norm):
+    if re.search(r"\b(?:10[:.]?00|10\s*(?:am|baje|vajta)|(?:subah|sakali)\s*10|das\s*baje|daha\s*vajta)\b", norm):
         return "1000"
 
     # Generic hour extraction near morning/afternoon/evening
-    m = re.search(r"\b(10|11|2|4)\b(?=\s*(?:am|pm|baje|o'?clock|:00)?)", norm)
+    m = re.search(r"\b(10|11|2|4)\b(?=\s*(?:am|pm|baje|vajta|o'?clock|:00)?)", norm)
     if m:
         hr = m.group(1)
         if hr == "10":
@@ -459,19 +505,19 @@ def parse_time_code(text: str) -> str | None:
             return "1100"
         if hr == "2":
             return "1400"
-        if hr == "4" and ("shaam" in norm or "evening" in norm or "pm" in norm):
+        if hr == "4" and ("shaam" in norm or "sandhyakali" in norm or "evening" in norm or "pm" in norm):
             return "1630"
     return None
 
 
 def parse_time_period_codes(text: str) -> list[str]:
-    """Map coarse time-of-day hints ('subah', 'morning', 'shaam') to matching slot codes."""
+    """Map coarse time-of-day hints ('subah', 'sakali', 'morning', 'shaam', 'sandhyakali') to matching slot codes."""
     norm = normalize_multilingual_text(text).lower()
-    if any(w in norm for w in ("subah", "morning", "savere")):
+    if any(w in norm for w in ("subah", "sakali", "morning", "savere")):
         return ["1000", "1100"]
-    if any(w in norm for w in ("dopahar", "afternoon")):
+    if any(w in norm for w in ("dopahar", "dupari", "afternoon")):
         return ["1400"]
-    if any(w in norm for w in ("shaam", "evening")):
+    if any(w in norm for w in ("shaam", "sandhyakali", "evening")):
         return ["1630"]
     return []
 
@@ -480,7 +526,7 @@ def resolve_date_target(
     date_hint: str,
     available_start_isos: list[str],
 ) -> str | None:
-    """Resolve English/Hinglish/Hindi date hint against available slot YYYY-MM-DD dates."""
+    """Resolve English/Hinglish/Hindi/Marathi date hint against available slot YYYY-MM-DD dates."""
     if not date_hint or not available_start_isos:
         return None
     norm = normalize_multilingual_text(date_hint).lower()
@@ -494,12 +540,15 @@ def resolve_date_target(
         "day_after_tomorrow": 1,
         "parso": 1,
         "parson": 1,
+        "parva": 1,
+        "parwa": 1,
         "day after tomorrow": 1,
         "kal ke baad": 1,
         "narso": 2,
         "in 3 days": 2,
         "tomorrow": 0,
         "kal": 0,
+        "udya": 0,
         "tmrw": 0,
         "next day": 0,
     }
@@ -581,16 +630,16 @@ def parse_caller_query(text: str, available_start_isos: list[str] | None = None)
     elif any(w in lower for w in ("cancel", "cancelled", "radd")):
         intent = "cancel"
     elif (
-        any(w in lower for w in ("reschedule", "postpone", "prepone", "move my", "change my slot", "badalna", "shift"))
+        any(w in lower for w in ("reschedule", "postpone", "prepone", "move my", "change my slot", "badalna", "badla", "shift"))
         or (re.search(r"\b(?:move|change)\b", lower) is not None and (appt_m is not None or "appointment" in lower or "slot" in lower))
     ):
         intent = "reschedule"
-    elif any(w in lower for w in ("my appointment", "my appointments", "meri appointment", "lookup appointment")):
+    elif any(w in lower for w in ("my appointment", "my appointments", "meri appointment", "majhi appointment", "mazhi appointment", "lookup appointment")):
         intent = "list_appointments"
     elif any(
         w in lower
         for w in (
-            "book", "slot", "appointment", "schedule", "chahiye", "lagana", "mil sakta",
+            "book", "slot", "appointment", "schedule", "chahiye", "pahije", "havi", "have", "lagana", "mil sakta", "bhetel",
             "checkup", "consultation", "cleaning",
         )
     ) and not any(q in lower for q in ("policy", "fee", "fees", "cost", "price", "hours", "timing", "fasting", "khana")):
@@ -601,7 +650,7 @@ def parse_caller_query(text: str, available_start_isos: list[str] | None = None)
             "hour", "hours", "open", "sunday", "address", "location", "parking", "fee", "fees",
             "cost", "price", "fasting", "khana", "chai", "coffee", "water", "policy", "upi",
             "card", "cash", "gst", "insurance", "cashless", "report", "emergency", "108",
-            "samay", "kahan", "pata", "kitna", "kitni", "what", "when", "where", "how",
+            "samay", "kahan", "kothe", "pata", "kitna", "kitni", "kiti", "what", "when", "where", "how",
         )
     ):
         intent = "kb_qa"
