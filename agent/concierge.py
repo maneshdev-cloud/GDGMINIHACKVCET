@@ -20,6 +20,7 @@ from agent.fallbacks import SAFE_MODE_CALLBACK_SPEECH, ProviderCircuitBreaker
 
 IDLE_NUDGE_FIRST_SECONDS = 15.0
 IDLE_NUDGE_SECOND_SECONDS = 15.0
+CONNECT_GREETING_DELAY_SECONDS = 1.2
 
 # Static top-anchored system prompt (byte-identical across turns for lowest TTFT via prefix caching).
 BASE_INSTRUCTIONS = """You are VeriDesk, the warm, emotionally intelligent, human-sounding front-desk voice concierge for Apex Care Clinic in Vasai.
@@ -28,6 +29,7 @@ Follow these core reception goals and strict safety rules on every turn:
    - Sound like a real, caring Indian clinic receptionist talking naturally on the phone—never sound like an email, chatbot, or template.
    - Use 1 to 2 short spoken sentences per turn. NEVER output markdown, asterisks, bullet points, emojis, or technical words like slot_id, idempotency_key, or database receipt.
    - Identity Intro: If the caller asks who they are speaking with (e.g., "Hello, kis se baat ho rahi hai?", "Who am I speaking with?", "Aap kaun bol rahe ho?"), introduce yourself warmly: "Main Apex Care Clinic se VeriDesk bol rahi hoon — bataiye main aapki kya madad kar sakti hoon?" or "Hi, this is VeriDesk from Apex Care Clinic — how can I help you today?"
+   - Bare Greeting Only ("Hello", "Hi", "Heelo", "Hii", "Hey", "Namaste", "Namaskar"): If the caller only says a greeting with no question or request yet, do NOT call any tools and do NOT ask for phone/PIN yet. Welcome them warmly as VeriDesk at Apex Care Clinic in 1 short sentence matching their language and ask whether they want to book/manage an appointment or check clinic details.
    - Mirror the caller's exact language mix effortlessly mid-conversation across English, Hindi, Hinglish, and Marathi (e.g., "Bilkul, main abhi check kar leti hoon", "Nakkich, me aata slot baghte", "Sure, let me look that up for you right away"), and clarify relative dates cleanly as Day, Date, and AM/PM.
    - Marathi Spoken Clarity: Whenever responding in Marathi (especially on fallback TTS), write out dates, times, consultation fees, and numbers in spoken Marathi words (e.g., "सहा डिसेंबर", "अकरा वाजता", "पाचशे रुपये") instead of raw digits so speech synthesis pronounces them naturally.
 2. Casual Slang, Sarcasm & Profanity De-Escalation (EN / HI / Hinglish / Marathi):
@@ -136,6 +138,28 @@ _DOCTOR_PROMPT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BARE_GREETING_RE = re.compile(
+    r"^[\s.,!?।\"']*"
+    r"(?:h+e+l+o+w*|h+a+l+o+|h+i+|h+e+y+|namaste|namaskaar|namaskar|नमस्ते|नमस्कार|हॅलो|हेलो)"
+    r"(?:[\s,]+(?:h+e+l+o+w*|h+a+l+o+|h+i+|h+e+y+|there|please|ji|madam|ma'?am|sir|जी))*"
+    r"[\s.,!?।\"']*$",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def is_bare_greeting(text: str) -> bool:
+    """Return True strictly when caller utterance is only a standalone greeting (e.g., 'hello', 'heelo', 'hii')."""
+    clean = (text or "").strip()
+    return bool(clean and _BARE_GREETING_RE.match(clean))
+
+
+def _last_chat_item_is_user(chat_ctx: ChatContext) -> bool:
+    items = [it for it in getattr(chat_ctx, "items", []) if not _is_snapshot_message(it)]
+    if not items:
+        return False
+    last_item = items[-1]
+    return isinstance(last_item, ChatMessage) and last_item.role == "user"
+
 _SNAPSHOT_PREFIX = "[Workflow State Snapshot]"
 
 
@@ -231,6 +255,9 @@ class ClinicConcierge(Agent):
         primary_llm_name: str = "gemini",
         fallback_llms: list[tuple[str, Any]] | None = None,
         on_safe_mode_fallback: Callable[[str], Any] | None = None,
+        wait_until_caller_ready: Callable[[], Any] | None = None,
+        greeting_delay_seconds: float = CONNECT_GREETING_DELAY_SECONDS,
+        enable_welcome_greeting: bool = True,
     ) -> None:
         instructions = BASE_INSTRUCTIONS
         if prompt_addendum.strip():
@@ -242,6 +269,9 @@ class ClinicConcierge(Agent):
         self.primary_llm_name = primary_llm_name
         self.fallback_llms: list[tuple[str, Any]] = list(fallback_llms or [])
         self._on_safe_mode_fallback = on_safe_mode_fallback
+        self._wait_until_caller_ready = wait_until_caller_ready
+        self.greeting_delay_seconds = max(0.0, float(greeting_delay_seconds))
+        self.enable_welcome_greeting = bool(enable_welcome_greeting)
 
         # Per-turn verification state (MUST reset on every user turn!)
         self.turn_id: int = 0
@@ -258,7 +288,10 @@ class ClinicConcierge(Agent):
         self.last_caller_activity_at: float = time.monotonic()
         self.idle_nudge_stage: int = 0
         self.on_hold: bool = False
+        self.user_is_speaking: bool = False
         self.agent_is_speaking: bool = False
+        self._welcome_spoken: bool = False
+        self._welcome_task: asyncio.Task[None] | None = None
         self.last_tool_started_at: float | None = None
         self.turn_last_idempotency_key: str | None = None
         self._tool_ack_task: asyncio.Task[None] | None = None
@@ -273,10 +306,17 @@ class ClinicConcierge(Agent):
             "next_idempotency_hint": f"op-{uuid.uuid4().hex[:8]}",
         }
 
+    def cancel_pending_welcome(self) -> None:
+        """Cancel any scheduled post-connect welcome greeting before it speaks."""
+        if self._welcome_task is not None and not self._welcome_task.done():
+            self._welcome_task.cancel()
+        self._welcome_task = None
+
     def note_caller_activity(self) -> None:
         """Reset inactivity timer whenever caller speaks, turns complete, or a tool executes."""
         self.last_caller_activity_at = time.monotonic()
         self.idle_nudge_stage = 0
+        self.cancel_pending_welcome()
 
     def set_hold(self, on_hold: bool) -> None:
         """Pause/resume idle silence timers and outgoing TTS while caller has placed the call on hold."""
@@ -284,8 +324,35 @@ class ClinicConcierge(Agent):
         self.on_hold = held
         if held:
             self._cancel_pending_tool_ack()
+            self.cancel_pending_welcome()
         else:
             self.note_caller_activity()
+
+    def welcome_greeting_phrase(self) -> str:
+        """Return initial welcome line spoken once caller participant has connected and audio has settled."""
+        if self.caller_language == "mr":
+            return "नमस्कार, Apex Care Clinic मध्ये आपले स्वागत आहे — मी VeriDesk बोलतेय. आज मी तुमची कशी मदत करू?"
+        if self.caller_language in ("hi", "hinglish"):
+            return "Namaste, Apex Care Clinic mein aapka swagat hai — main VeriDesk bol rahi hoon. Bataiye aaj main aapki kya madad kar sakti hoon?"
+        return "Hello, welcome to Apex Care Clinic — this is VeriDesk. How can I help you today?"
+
+    def bare_greeting_reply(self, user_text: str = "") -> str:
+        """Return a natural warm reply when the caller only says 'Hello' / 'Hi' / 'Heelo' / 'Hii'."""
+        lower = (user_text or "").lower()
+        if "नमस्कार" in (user_text or "") or "namaskar" in lower or self.caller_language == "mr":
+            self.caller_language = "mr"
+            if self._welcome_spoken:
+                return "नमस्कार! सांगा, तुम्हाला अपॉइंटमेंट बुक करायची आहे का डॉक्टर किंवा क्लिनिकची वेळ हवी आहे?"
+            return "नमस्कार, Apex Care Clinic मधून VeriDesk बोलतेय — सांगा, आज मी अपॉइंटमेंट किंवा क्लिनिकच्या माहितीबाबत कशी मदत करू?"
+        if "नमस्ते" in (user_text or "") or "namaste" in lower or self.caller_language in ("hi", "hinglish"):
+            if self.caller_language == "en":
+                self.caller_language = "hinglish"
+            if self._welcome_spoken:
+                return "Hello! Bataiye aapko appointment book karna hai ya doctors aur timings ke baare mein jaankari chahiye?"
+            return "Namaste, Apex Care Clinic se VeriDesk bol rahi hoon — bataiye aapko appointment book karna hai ya clinic ke baare mein jaankari chahiye?"
+        if self._welcome_spoken:
+            return "Hi there! Would you like to book or check an appointment, or ask about our doctors and hours?"
+        return "Hi, welcome to Apex Care Clinic — this is VeriDesk. Would you like to book an appointment or ask about our doctors and timings?"
 
     def idle_nudge_phrase(self) -> str:
         """Return a polite 15-second inactivity prompt in caller's active language."""
@@ -661,12 +728,62 @@ class ClinicConcierge(Agent):
 
         return clean, True, None
 
-    async def on_enter(self) -> None:
-        if os.getenv("RUN_LIVE_EVALS", "0") == "1":
+    async def _run_delayed_welcome(self) -> None:
+        """Wait for caller participant join + brief settle pause; greet unless caller spoke first."""
+        try:
+            if self._wait_until_caller_ready is not None:
+                res = self._wait_until_caller_ready()
+                if asyncio.iscoroutine(res):
+                    await res
+
+            remaining = self.greeting_delay_seconds
+            while remaining > 0:
+                if (
+                    self.on_hold
+                    or self.user_is_speaking
+                    or self.agent_is_speaking
+                    or self._welcome_spoken
+                    or self.turn_id > 0
+                ):
+                    return
+                step = min(0.1, remaining)
+                await asyncio.sleep(step)
+                remaining -= step
+
+            if (
+                self.on_hold
+                or self.user_is_speaking
+                or self.agent_is_speaking
+                or self._welcome_spoken
+                or self.turn_id > 0
+            ):
+                return
+
+            try:
+                sess = self.session
+            except Exception:
+                return
+            if sess is None:
+                return
+
+            greeting = self.welcome_greeting_phrase()
+            self._welcome_spoken = True
+            self.last_caller_activity_at = time.monotonic()
+            self.idle_nudge_stage = 0
+            self._emit("welcome_greeting", {"message": greeting, "language": self.caller_language})
+            sess.say(greeting, add_to_chat_ctx=True, allow_interruptions=True)
+        except asyncio.CancelledError:
             return
-        await self.session.generate_reply(
-            instructions="Greet the caller warmly as VeriDesk from Apex Care Clinic Vasai in one short natural sentence and ask how you can help."
-        )
+        except Exception:
+            return
+
+    async def on_enter(self) -> None:
+        if not self.enable_welcome_greeting or os.getenv("RUN_LIVE_EVALS", "0") == "1":
+            return
+        if self._welcome_spoken or self.turn_id > 0:
+            return
+        self.cancel_pending_welcome()
+        self._welcome_task = asyncio.create_task(self._run_delayed_welcome())
 
     async def on_user_turn_completed(self, turn_ctx: ChatContext, new_message: ChatMessage) -> None:
         self.reset_for_new_turn()
@@ -713,6 +830,28 @@ class ClinicConcierge(Agent):
     ) -> AsyncGenerator[ChatChunk | str, None]:
         """Stream tool calls with 3-tier circuit-breaker failover (Gemini -> Groq -> Safe-Mode) & Pre-TTS Gate."""
         self._sync_receipts_from_chat_ctx(chat_ctx)
+
+        if (
+            not self.turn_verified_receipts
+            and not self.turn_last_error
+            and _last_chat_item_is_user(chat_ctx)
+        ):
+            latest_user_text = next(
+                (item.text_content or "" for item in reversed(chat_ctx.items) if isinstance(item, ChatMessage) and item.role == "user"),
+                "",
+            )
+            if is_bare_greeting(latest_user_text):
+                self.cancel_pending_welcome()
+                reply = self.bare_greeting_reply(latest_user_text)
+                self._emit(
+                    "bare_greeting",
+                    {"language": self.caller_language, "after_welcome": self._welcome_spoken},
+                )
+                yield ChatChunk(
+                    id="veridesk-greeting",
+                    delta=ChoiceDelta(role="assistant", content=reply),
+                )
+                return
 
         last_id = "veridesk-chunk"
         last_usage = None

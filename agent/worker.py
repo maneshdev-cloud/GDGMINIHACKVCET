@@ -271,6 +271,7 @@ async def entrypoint(ctx: JobContext) -> None:
         primary_llm_name=primary_llm_name,
         fallback_llms=fallback_llms,
         on_safe_mode_fallback=_create_safe_mode_ticket,
+        wait_until_caller_ready=ctx.wait_for_participant,
     )
     effective_turn_handling = {
         **turn_handling,
@@ -381,9 +382,11 @@ async def entrypoint(ctx: JobContext) -> None:
         new_st = getattr(ev, "new_state", None)
         if new_st == "speaking":
             user_is_speaking = True
+            agent.user_is_speaking = True
             agent.note_caller_activity()
         elif old_st == "speaking" and new_st == "listening":
             user_is_speaking = False
+            agent.user_is_speaking = False
             agent.note_caller_activity()
             turn_timing["user_ended_at"] = time.perf_counter()
             turn_timing["llm_ttft_ms"] = None
@@ -426,6 +429,7 @@ async def entrypoint(ctx: JobContext) -> None:
         text = str(getattr(ev, "transcript", "") or "").strip()
         if not text:
             return
+        agent.note_caller_activity()
         is_final = bool(getattr(ev, "is_final", False))
         item_id = getattr(ev, "item_id", None)
         if item_id:
@@ -684,6 +688,7 @@ async def entrypoint(ctx: JobContext) -> None:
     async def _shutdown_cleanup() -> None:
         nonlocal watcher_closed
         watcher_closed = True
+        agent.cancel_pending_welcome()
         for task in (watcher_task, idle_watcher_task):
             if not task.done():
                 task.cancel()
@@ -693,6 +698,7 @@ async def entrypoint(ctx: JobContext) -> None:
     def _on_close(_ev: Any) -> None:
         nonlocal watcher_closed
         watcher_closed = True
+        agent.cancel_pending_welcome()
         for task in (watcher_task, idle_watcher_task):
             if not task.done():
                 task.cancel()

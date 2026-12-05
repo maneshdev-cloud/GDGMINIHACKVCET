@@ -1729,6 +1729,76 @@ def test_strict_patient_data_isolation_and_appointment_dates(tmp_path: Path, mon
         bm.conn.close()
 
 
+@pytest.mark.asyncio
+async def test_delayed_welcome_greeting_and_bare_hello_handling(monkeypatch: pytest.MonkeyPatch):
+    """Verify on_enter waits for participant + settle delay without immediate fire, and bare hello/hi replies cleanly at 0 tokens."""
+    from agent.concierge import is_bare_greeting
+
+    # 1. Bare greeting classifier handles STT variants without hijacking real questions
+    for g in ("hello", "Heelo", "hii", "Hii!", "hey", "hello hello", "Namaste", "नमस्कार"):
+        assert is_bare_greeting(g) is True, f"Expected bare greeting match: {g}"
+    for q in ("Hello, kis se baat ho rahi hai?", "Hi I want to book an appointment", "Hello Sunday hours?"):
+        assert is_bare_greeting(q) is False, f"Question must NOT be caught by bare greeting: {q}"
+
+    # 2. Delayed on_enter waits for caller participant + settle delay (does NOT speak immediately on touch)
+    ready_event = asyncio.Event()
+    spoken: list[tuple[str, bool, bool]] = []
+    emitted: list[tuple[str, dict]] = []
+
+    class _FakeSession:
+        def say(self, text: str, *, add_to_chat_ctx: bool = True, allow_interruptions: bool = True):
+            spoken.append((text, add_to_chat_ctx, allow_interruptions))
+
+    agent = ClinicConcierge(
+        on_telemetry=lambda ev, pl, _tid: emitted.append((ev, pl)),
+        wait_until_caller_ready=ready_event.wait,
+        greeting_delay_seconds=0.15,
+    )
+    monkeypatch.setattr(ClinicConcierge, "session", property(lambda _self: _FakeSession()))
+    monkeypatch.delenv("RUN_LIVE_EVALS", raising=False)
+
+    await agent.on_enter()
+    await asyncio.sleep(0.05)
+    assert spoken == []  # Did not fire before caller participant joined!
+
+    ready_event.set()
+    await asyncio.sleep(0.05)
+    assert spoken == []  # Did not fire before settle delay elapsed!
+
+    await asyncio.sleep(0.20)
+    assert len(spoken) == 1
+    assert "Apex Care Clinic" in spoken[0][0]
+    assert spoken[0][1] is True and spoken[0][2] is True
+    assert any(ev == "welcome_greeting" for ev, _ in emitted)
+
+    # 3. Caller replying just 'Heelo' / 'Hii' after welcome gets concise non-repetitive guidance with 0 external tokens
+    ctx_after = ChatContext(
+        items=[
+            ChatMessage(role="system", content=["sys"]),
+            ChatMessage(role="user", content=["Heelo"]),
+        ]
+    )
+    chunks = [c async for c in agent.llm_node(ctx_after, [], None)]
+    reply = "".join((c.delta.content or "") for c in chunks if getattr(c, "delta", None))
+    assert "book" in reply.lower() or "doctors" in reply.lower()
+    assert any(ev == "bare_greeting" and pl.get("after_welcome") is True for ev, pl in emitted)
+
+    # 4. If caller speaks first before settle delay completes, delayed welcome aborts cleanly without overlapping
+    spoken2: list[str] = []
+
+    class _FakeSession2:
+        def say(self, text: str, **_kw):
+            spoken2.append(text)
+
+    agent2 = ClinicConcierge(greeting_delay_seconds=0.25)
+    monkeypatch.setattr(ClinicConcierge, "session", property(lambda _self: _FakeSession2()))
+    await agent2.on_enter()
+    agent2.note_caller_activity()
+    await asyncio.sleep(0.30)
+    assert spoken2 == []
+
+
+
 
 
 
