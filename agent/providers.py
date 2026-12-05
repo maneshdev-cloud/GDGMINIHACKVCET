@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import time
 from typing import Any
 
 from dotenv import load_dotenv
@@ -230,7 +231,7 @@ def build_tts(speech_provider: str | None = None, *, language: str = "en") -> tt
                 model=resolve_deepgram_tts_model(language),
                 encoding="linear16",
                 sample_rate=24000,
-                word_tokenizer=tokenize.basic.SentenceTokenizer(min_sentence_len=12),
+                word_tokenizer=tokenize.basic.SentenceTokenizer(min_sentence_len=4, stream_context_len=4),
             )
         except Exception as exc:
             logger.warning("Deepgram TTSv2 unavailable or failed (%s); falling back to aura-2.", exc)
@@ -244,6 +245,39 @@ def build_tts(speech_provider: str | None = None, *, language: str = "en") -> tt
         encoding="linear16",
         sample_rate=24000,
     )
+
+
+def warm_tts_pool(tts_inst: Any, *, max_age_secs: float = 40.0) -> None:
+    """Keep streaming TTS WebSockets (e.g. Deepgram Flux TTSv2) warm and recycle stale idle sockets."""
+    if tts_inst is None:
+        return
+    targets = [tts_inst, *(getattr(tts_inst, "_tts_instances", None) or []), *(getattr(tts_inst, "_tts", None) or [])]
+    seen_ids: set[int] = set()
+    now = time.time()
+    for target in targets:
+        if id(target) in seen_ids:
+            continue
+        seen_ids.add(id(target))
+        pool = getattr(target, "_pool", None)
+        if pool is not None:
+            connections = getattr(pool, "_connections", None)
+            available = getattr(pool, "_available", None)
+            if isinstance(connections, dict) and isinstance(available, set):
+                for conn in list(available):
+                    created_at = connections.get(conn, 0.0)
+                    if created_at and (now - created_at) > max_age_secs:
+                        try:
+                            pool.remove(conn)
+                        except Exception:
+                            pass
+                if available:
+                    continue
+        prewarm_fn = getattr(target, "prewarm", None)
+        if callable(prewarm_fn):
+            try:
+                prewarm_fn()
+            except Exception:
+                pass
 
 
 def build_groq_llm(model_name: str | None = None) -> llm.LLM:

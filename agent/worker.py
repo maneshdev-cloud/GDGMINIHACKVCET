@@ -42,6 +42,7 @@ from agent.providers import (
     build_vad_and_turn_handling,
     load_fast_vad,
     resolve_effective_providers,
+    warm_tts_pool,
 )
 from backend.nlu import detect_language
 
@@ -100,8 +101,21 @@ server = AgentServer()
 
 
 def prewarm(proc: JobProcess) -> None:
-    """Preload Silero VAD ONNX model once per worker process to eliminate cold-start delay."""
+    """Preload Silero VAD, hyphenation regexes, and GenAI LLM client once per worker process."""
     proc.userdata["vad"] = load_fast_vad()
+    try:
+        multilingual_hyphenate_word("appointment")
+        multilingual_hyphenate_word("अपॉइंटमेंट")
+    except Exception:
+        pass
+    try:
+        breaker = ProviderCircuitBreaker(cooldown_seconds=60.0)
+        _, eff_llm = resolve_effective_providers()
+        proc.userdata["llm_chain"] = build_llm_chain(breaker, llm_provider=eff_llm)
+        proc.userdata["llm_chain_provider"] = eff_llm
+        proc.userdata["llm_chain_loop"] = None
+    except Exception:
+        pass
 
 
 server.setup_fnc = prewarm
@@ -231,17 +245,27 @@ async def entrypoint(ctx: JobContext) -> None:
         prewarmed_vad=prewarmed_vad if prewarmed_vad is not None else load_fast_vad(),
     )
     tts_inst = build_resilient_tts(breaker, speech_provider=speech_provider)
-    primary_llm_name, primary_llm_inst, fallback_llms = build_llm_chain(breaker, llm_provider=llm_provider)
+    prewarmed_chain = None
+    running_loop = asyncio.get_running_loop()
+    if hasattr(ctx, "proc") and hasattr(ctx.proc, "userdata"):
+        ud = ctx.proc.userdata
+        bound_loop = ud.get("llm_chain_loop")
+        if ud.get("llm_chain") and ud.get("llm_chain_provider") == llm_provider and bound_loop in (None, running_loop):
+            prewarmed_chain = ud["llm_chain"]
+            ud["llm_chain_loop"] = running_loop
+    if prewarmed_chain is not None:
+        primary_llm_name, primary_llm_inst, fallback_llms = prewarmed_chain
+    else:
+        primary_llm_name, primary_llm_inst, fallback_llms = build_llm_chain(breaker, llm_provider=llm_provider)
 
     # Prewarm TTS WebSocket & LLM HTTP connection pools during standby with zero billable tokens.
-    warmed_at = time.monotonic()
-    for warm_target in (tts_inst, primary_llm_inst):
-        prewarm_fn = getattr(warm_target, "prewarm", None)
-        if callable(prewarm_fn):
-            try:
-                prewarm_fn()
-            except Exception:
-                pass
+    warm_tts_pool(tts_inst)
+    prewarm_llm = getattr(primary_llm_inst, "prewarm", None)
+    if callable(prewarm_llm):
+        try:
+            prewarm_llm()
+        except Exception:
+            pass
     addendum = await _fetch_active_addendum(backend_url)
 
     mcp_toolset = MCPToolset(
@@ -497,6 +521,7 @@ async def entrypoint(ctx: JobContext) -> None:
             turn_timing["user_ended_at"] = None
             if agent.idle_nudge_stage == 0:
                 agent.last_caller_activity_at = time.monotonic()
+            warm_tts_pool(tts_inst)
         if new_st == "speaking" and turn_timing["user_ended_at"] is not None:
             turn_ms = round((time.perf_counter() - turn_timing["user_ended_at"]) * 1000.0, 1)
             turn_timing["user_ended_at"] = None
@@ -794,14 +819,23 @@ async def entrypoint(ctx: JobContext) -> None:
                         pass
                     break
 
+    async def _tts_keepalive_watcher() -> None:
+        """Keep Deepgram Flux TTS pooled WebSocket warm and recycle stale idle connections cleanly."""
+        while not watcher_closed:
+            await asyncio.sleep(20.0)
+            if watcher_closed or agent.agent_is_speaking:
+                continue
+            warm_tts_pool(tts_inst, max_age_secs=40.0)
+
     watcher_task = asyncio.create_task(_stuck_tool_watcher())
     idle_watcher_task = asyncio.create_task(_idle_silence_watcher())
+    tts_keepalive_task = asyncio.create_task(_tts_keepalive_watcher())
 
     async def _shutdown_cleanup() -> None:
         nonlocal watcher_closed
         watcher_closed = True
         agent.cancel_pending_welcome()
-        for task in (watcher_task, idle_watcher_task):
+        for task in (watcher_task, idle_watcher_task, tts_keepalive_task):
             if not task.done():
                 task.cancel()
         if session_started or len(latencies_ms) > 0:
@@ -812,7 +846,7 @@ async def entrypoint(ctx: JobContext) -> None:
         nonlocal watcher_closed
         watcher_closed = True
         agent.cancel_pending_welcome()
-        for task in (watcher_task, idle_watcher_task):
+        for task in (watcher_task, idle_watcher_task, tts_keepalive_task):
             if not task.done():
                 task.cancel()
         if session_started or len(latencies_ms) > 0:
@@ -841,33 +875,20 @@ async def entrypoint(ctx: JobContext) -> None:
                 p.cancel()
             if disconnect_wait in done and not call_activated_ev.is_set():
                 watcher_closed = True
-                for task in (watcher_task, idle_watcher_task):
+                for task in (watcher_task, idle_watcher_task, tts_keepalive_task):
                     if not task.done():
                         task.cancel()
                 return
         except asyncio.CancelledError:
             watcher_closed = True
-            for task in (watcher_task, idle_watcher_task):
+            for task in (watcher_task, idle_watcher_task, tts_keepalive_task):
                 if not task.done():
                     task.cancel()
             return
 
-    # Wake from standby: refresh pooled TTS WebSockets (e.g. Deepgram TTSv2) if standby waited >45s so first utterance never stalls.
-    if is_standby and (time.monotonic() - warmed_at) > 45.0:
-        tts_targets = [tts_inst, *getattr(tts_inst, "_tts", [])]
-        for target in tts_targets:
-            pool = getattr(target, "_pool", None)
-            if pool is not None and callable(getattr(pool, "invalidate", None)):
-                try:
-                    pool.invalidate()
-                except Exception:
-                    pass
-            prewarm_fn = getattr(target, "prewarm", None)
-            if callable(prewarm_fn):
-                try:
-                    prewarm_fn()
-                except Exception:
-                    pass
+    # Wake from standby: ensure pooled TTS WebSockets (e.g. Deepgram Flux TTSv2) are fresh & preconnected.
+    if is_standby:
+        warm_tts_pool(tts_inst, max_age_secs=40.0)
 
     session_started = True
     call_started_at = time.monotonic()

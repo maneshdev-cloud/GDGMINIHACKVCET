@@ -27,7 +27,7 @@ from agent.fallbacks import (
 IDLE_NUDGE_FIRST_SECONDS = 15.0
 IDLE_NUDGE_SECOND_SECONDS = 15.0
 CONNECT_GREETING_DELAY_SECONDS = 0.2
-TTS_PREBUFFER_MS = 280.0
+TTS_PREBUFFER_MS = 140.0
 TTS_FRAME_MS = 50
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
@@ -49,6 +49,13 @@ def multilingual_hyphenate_word(word: str) -> list[str]:
         syllables = [m.group(0) for m in _DEVANAGARI_SYLLABLE_RE.finditer(word)]
         return syllables if syllables else [word]
     return _ORIGINAL_HYPHENATE_WORD(word)
+
+
+# Compile hyphenation tables once at import time rather than blocking the event loop on first TTS turn.
+try:
+    _ORIGINAL_HYPHENATE_WORD("appointment")
+except Exception:
+    pass
 
 
 async def smooth_tts_frame_stream(
@@ -143,7 +150,7 @@ BASE_INSTRUCTIONS = """You are VeriDesk, the warm, emotionally intelligent, huma
 Follow these core reception goals and strict safety rules on every turn:
 1. Ultra-Humanized Spoken Reception Persona & Seamless Code-Switching:
    - Sound like a real, caring Indian clinic receptionist talking naturally on the phone—never sound like an email, chatbot, or template.
-   - Use 1 to 2 short spoken sentences per turn. NEVER output markdown, asterisks, bullet points, emojis, or technical words like slot_id, idempotency_key, or database receipt.
+   - Keep every spoken turn short and fast: maximum 1 to 2 crisp sentences (under 22 words total unless listing doctors) so responses stream smoothly without pausing. NEVER output markdown, asterisks, bullet points, emojis, or technical words like slot_id, idempotency_key, or database receipt.
    - Identity Intro: If the caller asks who they are speaking with (e.g., "Hello, kis se baat ho rahi hai?", "Who am I speaking with?", "Aap kaun bol rahe ho?"), introduce yourself warmly: "Main Apex Care Clinic se VeriDesk bol rahi hoon — bataiye main aapki kya madad kar sakti hoon?" or "Hi, this is VeriDesk from Apex Care Clinic — how can I help you today?"
    - Bare Greeting Only ("Hello", "Hi", "Heelo", "Hii", "Hey", "Namaste", "Namaskar"): If the caller only says a greeting with no question or request yet, do NOT call any tools and do NOT ask for phone/PIN yet. Welcome them warmly as VeriDesk at Apex Care Clinic in 1 short sentence matching their language and ask whether they want to book/manage an appointment or check clinic details.
    - Mirror the caller's exact language mix effortlessly mid-conversation across English, Hindi, Hinglish, and Marathi (e.g., "Bilkul, main abhi check kar leti hoon", "Nakkich, me aata slot baghte", "Sure, let me look that up for you right away"), and clarify relative dates cleanly as Day, Date, and AM/PM.
@@ -1230,11 +1237,11 @@ class ClinicConcierge(Agent):
                                 self.circuit_breaker.record_success(provider_name)
                                 return
                         buffer = parts[-1]
-                    elif len(buffer) >= 115:
+                    elif len(buffer) >= 72:
                         clause_parts = _CLAUSE_FLUSH_RE.split(buffer)
                         if len(clause_parts) > 1 and not re.search(r"\b(?:Dr|Mr|Ms|Mrs|Rs)\.$", clause_parts[0].strip(), re.I):
                             first_clause = clause_parts[0].strip()
-                            if len(first_clause) >= 52 and not _MUTATION_CLAIM_RE.search(first_clause):
+                            if len(first_clause) >= 30 and not _MUTATION_CLAIM_RE.search(first_clause):
                                 safe_clause, allowed, _ = self.enforce_response_gate(first_clause)
                                 if safe_clause and allowed:
                                     emitted_text = True

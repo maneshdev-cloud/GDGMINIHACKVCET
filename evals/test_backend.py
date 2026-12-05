@@ -1940,9 +1940,9 @@ async def test_standby_preconnect_tts_smoothing_sarvam_wav_routing_and_marathi_n
     assert "डेस्ककडे" in get_safe_mode_callback_speech("mr")
     assert "डेस्क पर" in get_safe_mode_callback_speech("hi")
 
-    # 6. Voice smoothness & Deepgram TTSv2 sentence tokenization & fast AEC/transcript config
+    # 6. Voice smoothness & Deepgram TTSv2 sentence tokenization & startup prewarming
     assert TTS_FRAME_MS == 50
-    assert TTS_PREBUFFER_MS == 280.0
+    assert TTS_PREBUFFER_MS == 140.0
 
     async def _burst_200ms():
         samples_200 = (sample_rate * 200) // 1000
@@ -1972,6 +1972,7 @@ async def test_standby_preconnect_tts_smoothing_sarvam_wav_routing_and_marathi_n
     assert "aec_warmup_duration=0.0" in worker_text
     assert "pre_connect_audio=False" in worker_text
     assert "transcription_speed_factor=1.0" in worker_text
+    assert "llm_chain" in worker_text and "warm_tts_pool" in worker_text
 
 
 
