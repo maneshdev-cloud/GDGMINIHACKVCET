@@ -1,0 +1,1 @@
+{"rewrites":[{"destination":"https://serious-jenny-supplements-asn.trycloudflare.com/api/:path*","source":"/api/:path*"}]}
