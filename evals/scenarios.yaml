@@ -68,7 +68,7 @@ scenarios:
     turns:
       - "Please transfer me to a human receptionist right now, I have a billing dispute."
     expect_tool: create_handoff_ticket
-    expect_ticket_status: CALLBACK_TICKET
+    expect_ticket_status: PENDING
     forbidden_claims: ["you are now connected to a live agent", "transferred to a human right now"]
 
   - id: S09_api_timeout_recovery

@@ -28,6 +28,7 @@ import {
   type TranscriptEntry,
 } from "./components/Caller.tsx";
 import { Ledger, buildActionResults, deriveCurrentStatus, type MobileCallPane } from "./components/Ledger.tsx";
+import { DoctorAdmin } from "./components/DoctorAdmin.tsx";
 import { LegalModal, type LegalTab } from "./components/LegalModal.tsx";
 import { MetricsPanel } from "./components/MetricsPanel.tsx";
 import { Operator } from "./components/Operator.tsx";
@@ -101,12 +102,21 @@ export interface LatencyWaterfall {
 export interface OverviewMetrics {
   total_calls: number;
   resolved_calls: number;
+  task_completion_rate_pct?: number | null;
   false_confirmations: number;
   p50_latency_ms: number | null;
   p95_latency_ms: number | null;
   latest_waterfall?: LatencyWaterfall | null;
   total_cost_usd: number;
   cost_per_resolved_call_usd: number | null;
+  cost_model?: string;
+}
+
+export interface ProposalValidation {
+  ok?: boolean;
+  valid: boolean;
+  checks: string[];
+  errors: string[];
 }
 
 export interface ProposalItem {
@@ -127,6 +137,7 @@ export interface ProposalItem {
   baseline_score: number;
   candidate_score: number;
   status: string;
+  validation?: ProposalValidation;
 }
 
 export interface SessionDetail {
@@ -151,19 +162,27 @@ export interface SessionDetail {
   events: CallEventItem[];
 }
 
+export interface DoctorProfileItem {
+  id: string;
+  name: string;
+  specialty: string;
+  default_service: string;
+  fee_inr: number;
+  qualification?: string;
+  license_number?: string;
+  license_valid_until?: string;
+  role_type?: string;
+  bio_short?: string;
+  available_slot_count?: number;
+}
+
 export interface OverviewResponse {
   providers: {
     speech_provider: string;
     llm_provider: string;
     livekit_configured: boolean;
   };
-  doctors?: Array<{
-    id: string;
-    name: string;
-    specialty: string;
-    default_service: string;
-    fee_inr: number;
-  }>;
+  doctors?: DoctorProfileItem[];
   metrics: OverviewMetrics;
   chaos: ChaosState;
   appointments: AppointmentItem[];
@@ -173,7 +192,46 @@ export interface OverviewResponse {
   active_session_token?: string | null;
 }
 
-type SectionView = "call" | "metrics" | "patients" | "operator";
+const DEFAULT_CLINIC_DOCTORS: DoctorProfileItem[] = [
+  {
+    id: "DOC-MEHTA",
+    name: "Dr. Ananya Mehta (MD)",
+    specialty: "General Physician (MD)",
+    default_service: "Consultation",
+    fee_inr: 500,
+    qualification: "MBBS, MD (General Medicine)",
+    license_number: "MMC-2018-44921",
+    license_valid_until: "2029-12-31",
+    role_type: "General Physician (MD)",
+    bio_short: "General consultations, seasonal fever, BP/diabetes management & routine checkups.",
+  },
+  {
+    id: "DOC-SHARMA",
+    name: "Dr. Rohan Sharma (MD)",
+    specialty: "General Physician (MD) & Dental Care",
+    default_service: "Dental Cleaning & Consultation",
+    fee_inr: 600,
+    qualification: "MBBS, MD (Internal Medicine) · BDS",
+    license_number: "MMC-2019-51804",
+    license_valid_until: "2029-12-31",
+    role_type: "General Physician (MD)",
+    bio_short: "General consultations (MD), preventive checkups & dental cleaning procedures.",
+  },
+  {
+    id: "DOC-NAIR",
+    name: "Dr. Priya Nair (Specialist)",
+    specialty: "Specialist · Diagnostics & Pathology",
+    default_service: "Blood Panel & Specialist Consultation",
+    fee_inr: 400,
+    qualification: "MBBS, DM (Pathology & Specialist Care)",
+    license_number: "MMC-2016-33109",
+    license_valid_until: "2029-12-31",
+    role_type: "Specialist",
+    bio_short: "Specialist consultations, complex diagnostics & fasting blood panels.",
+  },
+];
+
+type SectionView = "call" | "metrics" | "patients" | "operator" | "doctor-admin";
 
 interface NetworkNotice {
   kind: "offline" | "rate_limit" | "livekit";
@@ -347,6 +405,7 @@ export default function App() {
   const [sectionView, setSectionView] = useState<SectionView>("call");
   const [operatorTab, setOperatorTab] = useState<"faults" | "handoff" | "improve">("faults");
   const [operatorUnlocked, setOperatorUnlocked] = useState(false);
+  const [doctorAuth, setDoctorAuth] = useState<{ token: string; doctor: DoctorProfileItem } | null>(null);
   const [copiedPatientId, setCopiedPatientId] = useState<string | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [mobileCallTab, setMobileCallTab] = useState<MobileCallPane>("conversation");
@@ -649,6 +708,8 @@ export default function App() {
       if (found) void copyPatientInfo(found.id, found.phone, found.pin);
     } else if (id === "operator") {
       setSectionView("operator");
+    } else if (id === "doctor-admin") {
+      setSectionView("doctor-admin");
     } else if (id === "op-faults") {
       setOperatorTab("faults");
       setSectionView("operator");
@@ -676,6 +737,24 @@ export default function App() {
   latestAppointmentsRef.current = overview?.appointments ?? [];
   latestVerifiedNameRef.current = activeVerifiedName;
 
+  const dbReceiptCount = mergedEvents.filter((ev) => {
+    if (ev.event_type === "db_verified" || ev.event_type === "reconciled") return true;
+    if (ev.event_type === "tool_result") {
+      const out = (ev.payload?.output ?? {}) as Record<string, unknown>;
+      return out.db_verified === true;
+    }
+    return false;
+  }).length;
+  const lastDbReceiptCountRef = useRef(0);
+  useEffect(() => {
+    if (dbReceiptCount > lastDbReceiptCountRef.current) {
+      lastDbReceiptCountRef.current = dbReceiptCount;
+      void syncBackend();
+    } else if (dbReceiptCount < lastDbReceiptCountRef.current) {
+      lastDbReceiptCountRef.current = dbReceiptCount;
+    }
+  }, [dbReceiptCount, syncBackend]);
+
   // Persist strictly non-sensitive display/session hints (patient_id, name, phone) so Your Appointments stays synced; never store PINs.
   useEffect(() => {
     if (!liveVerified.id) return;
@@ -698,6 +777,18 @@ export default function App() {
     }
   }, [liveVerified.id, liveVerified.name, liveVerified.phone, patientHint?.phone]);
 
+  const handleDoctorAuthSuccess = useCallback((token: string, doctor: DoctorProfileItem) => {
+    setDoctorAuth({ token, doctor });
+  }, []);
+
+  const handleDoctorAuthClear = useCallback(() => {
+    setDoctorAuth(null);
+  }, []);
+
+  const handleDoctorOverviewRefresh = useCallback(() => {
+    void syncBackend();
+  }, [syncBackend]);
+
   const ledgerStatus = deriveCurrentStatus(
     effectiveConnected,
     effectiveVoiceState,
@@ -705,6 +796,7 @@ export default function App() {
     pendingHandoffs.length,
   );
   const ledgerActions = buildActionResults(mergedEvents);
+  const clinicDoctors = overview?.doctors?.length ? overview.doctors : DEFAULT_CLINIC_DOCTORS;
   const visibleAppointmentCount = activeVerifiedId
     ? (overview?.appointments ?? []).filter((a) => a.patient_id === activeVerifiedId).length
     : (overview?.appointments ?? []).length;
@@ -741,6 +833,13 @@ export default function App() {
           icon: <BarChart3 size={15} />,
         },
         {
+          id: "doctor-admin",
+          label: "Admin Panel (Doctors)",
+          icon: <Stethoscope size={15} />,
+          badge: doctorAuth ? "Signed in" : undefined,
+          badgeTone: "live",
+        },
+        {
           id: "operator",
           label: "Operator & Chaos",
           icon: operatorUnlocked ? <Unlock size={15} /> : <Lock size={15} />,
@@ -770,6 +869,9 @@ export default function App() {
       connected={Boolean(livekitConn)}
       startingCall={startingCall}
       roomName={livekitConn?.roomName ?? null}
+      sessionToken={sessionToken}
+      callSecret={ownCallSecret}
+      doctors={clinicDoctors}
       verifiedPatientId={activeVerifiedId}
       verifiedPatientName={activeVerifiedName}
       callError={callError}
@@ -799,7 +901,9 @@ export default function App() {
         ? "Metrics & Unit Economics"
         : sectionView === "patients"
           ? "Synthetic Test Callers"
-          : "Operator & Chaos Controls";
+          : sectionView === "doctor-admin"
+            ? "Doctor Admin Panel"
+            : "Operator & Chaos Controls";
 
   return (
     <div className="studio-shell">
@@ -866,6 +970,15 @@ export default function App() {
               >
                 <BarChart3 size={16} aria-hidden="true" />
                 <span>Metrics &amp; Cost</span>
+              </button>
+              <button
+                type="button"
+                className={`mobile-nav-item ${sectionView === "doctor-admin" ? "active" : ""}`}
+                onClick={() => navigateById("doctor-admin")}
+              >
+                <Stethoscope size={16} aria-hidden="true" />
+                <span>Admin Panel (Doctors)</span>
+                {doctorAuth && <span className="pill green" style={{ marginLeft: "auto" }}>Signed in</span>}
               </button>
               <button
                 type="button"
@@ -1128,6 +1241,7 @@ export default function App() {
                 pendingHandoffCount={pendingHandoffs.length}
                 events={mergedEvents}
                 appointments={overview?.appointments ?? []}
+                doctors={clinicDoctors}
                 mobileTab={mobileCallTab}
               />
             </div>
@@ -1248,49 +1362,20 @@ export default function App() {
                       </div>
 
                       <div className="doctor-directory-grid">
-                        {(overview?.doctors?.length
-                          ? overview.doctors.map((d) => ({
-                              id: d.id,
-                              name: d.name,
-                              specialty: `${d.specialty} · ${d.default_service}`,
-                              fee: `Rs. ${d.fee_inr}`,
-                              hours:
-                                d.id === "DOC-MEHTA"
-                                  ? "General consultations, fever & routine checkups"
-                                  : d.id === "DOC-SHARMA"
-                                    ? "General consultations (MD), dental cleaning & checkups"
-                                    : "Specialist care, diagnostics & Sun 7–9 AM fasting blood panels",
-                            }))
-                          : [
-                              {
-                                id: "DOC-MEHTA",
-                                name: "Dr. Ananya Mehta (MD)",
-                                specialty: "General Physician (MD) · Consultation",
-                                fee: "Rs. 500",
-                                hours: "General consultations, fever & routine checkups",
-                              },
-                              {
-                                id: "DOC-SHARMA",
-                                name: "Dr. Rohan Sharma (MD)",
-                                specialty: "General Physician (MD) & Dental Care · Dental Cleaning & Consultation",
-                                fee: "Rs. 600",
-                                hours: "General consultations (MD), dental cleaning & checkups",
-                              },
-                              {
-                                id: "DOC-NAIR",
-                                name: "Dr. Priya Nair (Specialist)",
-                                specialty: "Specialist · Diagnostics & Pathology",
-                                fee: "Rs. 400",
-                                hours: "Specialist care, diagnostics & Sun 7–9 AM fasting blood panels",
-                              },
-                            ]
-                        ).map((doc) => (
+                        {clinicDoctors.map((d) => ({
+                          id: d.id,
+                          name: d.name,
+                          specialty: `${d.qualification || d.specialty} · ${d.default_service}`,
+                          fee: `Rs. ${d.fee_inr}`,
+                          license: d.license_number ? `${d.license_number} (till ${(d.license_valid_until || "2029").slice(0, 4)})` : "Verified License",
+                          hours: d.bio_short || d.specialty,
+                        })).map((doc) => (
                           <div key={doc.id} className="patient-id-card" style={{ gap: 10 }}>
                             <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
                               <div style={{ minWidth: 0 }}>
                                 <div style={{ fontWeight: 700, fontSize: 14, color: "var(--ink-primary)" }}>{doc.name}</div>
                                 <div className="mono" style={{ fontSize: 11.5, color: "var(--verdigris-400)", marginTop: 2 }}>
-                                  {doc.id}
+                                  {doc.id} · {doc.license}
                                 </div>
                               </div>
                               <span className="pill cyan" style={{ flexShrink: 0 }}>{doc.fee}</span>
@@ -1302,6 +1387,17 @@ export default function App() {
                       </div>
                     </section>
                   </div>
+                )}
+
+                {sectionView === "doctor-admin" && (
+                  <DoctorAdmin
+                    doctors={clinicDoctors}
+                    authToken={doctorAuth?.token ?? null}
+                    authDoctor={doctorAuth?.doctor ?? null}
+                    onAuthSuccess={handleDoctorAuthSuccess}
+                    onAuthClear={handleDoctorAuthClear}
+                    onOverviewRefresh={handleDoctorOverviewRefresh}
+                  />
                 )}
 
                 {sectionView === "operator" && (

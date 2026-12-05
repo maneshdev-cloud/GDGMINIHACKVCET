@@ -624,7 +624,10 @@ export function ThinkingPill({
           justifyContent: "center",
           whiteSpace: "nowrap",
           fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif',
-          fontSize: h * FONT,
+          fontSize:
+            label.length > 18
+              ? Math.min(h * FONT, Math.max(9.5, (width - 30) / (label.length * 0.56)))
+              : h * FONT,
           fontWeight: 600,
           letterSpacing: "0.01em",
           lineHeight: 1.3,

@@ -3,11 +3,43 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from typing import Any
 
-from backend.db import immediate_tx, now_ist_iso, rebuild_kb_fts
+from backend.db import immediate_tx, normalize_ticket_status, now_ist_iso, rebuild_kb_fts
+
+_UNSAFE_PROPOSAL_PATTERN = re.compile(
+    r"(<\s*script|javascript:|prescrib\w*|dosage|\bmg\s+tablet\b|antibiotic|diagnose\s+you|AIza[0-9A-Za-z_-]{16,}|sk_live_)",
+    re.IGNORECASE,
+)
+
+
+def summarize_ticket_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Count callback and handoff tickets using PENDING / RESOLVED primary statuses cleanly."""
+    seen_ids: set[str] = set()
+    pending = 0
+    resolved = 0
+
+    for table, id_col in (("callback_tickets", "ticket_id"), ("handoff_tickets", "id")):
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        if not exists:
+            continue
+        for row in conn.execute(f"SELECT {id_col} AS tid, status FROM {table}").fetchall():
+            tid = str(row["tid"])
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            if normalize_ticket_status(row["status"]) == "RESOLVED":
+                resolved += 1
+            else:
+                pending += 1
+
+    return {"pending": pending, "resolved": resolved, "total": pending + resolved}
 
 
 def generate_improvement_proposals(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -31,12 +63,43 @@ def generate_improvement_proposals(conn: sqlite3.Connection) -> list[dict[str, A
 
     handoff_rows = conn.execute(
         """
-        SELECT session_token, reason, intent
+        SELECT session_token, reason, intent, status
         FROM handoff_tickets
         ORDER BY created_at DESC
         LIMIT 20
         """
     ).fetchall()
+    callback_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'callback_tickets'"
+    ).fetchone()
+    callback_rows = (
+        conn.execute(
+            """
+            SELECT session_token, reason, source AS intent, status
+            FROM callback_tickets
+            ORDER BY created_at DESC
+            LIMIT 20
+            """
+        ).fetchall()
+        if callback_exists
+        else []
+    )
+    unresolved_tickets = [
+        r
+        for r in [*handoff_rows, *callback_rows]
+        if normalize_ticket_status(r["status"]) == "PENDING"
+    ]
+    error_events = conn.execute(
+        """
+        SELECT session_token, event_type, payload_json
+        FROM call_events
+        WHERE event_type IN ('slot_conflict', 'timeout_unknown', 'false_confirmation')
+        ORDER BY id DESC
+        LIMIT 20
+        """
+    ).fetchall()
+    ticket_evidence = unresolved_tickets or [*handoff_rows, *callback_rows]
+    error_sessions = list(dict.fromkeys(str(e["session_token"]) for e in error_events))
 
     proposals: list[dict[str, Any]] = []
 
@@ -116,8 +179,8 @@ def generate_improvement_proposals(conn: sqlite3.Connection) -> list[dict[str, A
                     ),
                 )
 
-    # Theme 2: Timeout/Escalation clarity policy addendum if escalations exist.
-    if handoff_rows:
+    # Theme 2: Timeout/Escalation/Date-clarity policy addendum if unresolved tickets or runtime errors exist.
+    if ticket_evidence or error_sessions:
         existing_policy = conn.execute(
             "SELECT id FROM improvement_proposals WHERE target_id = 'POLICY-HINGLISH-CONFIRM' AND status = 'DRAFT'"
         ).fetchone()
@@ -141,6 +204,9 @@ def generate_improvement_proposals(conn: sqlite3.Connection) -> list[dict[str, A
                 "scenario": "Caller uses Hinglish 'kal subah 11 baje' and self-corrects to Saturday",
                 "expected_behavior": "Explicitly confirms Day + Date + AM/PM before booking",
             }
+            evidence_refs = list(
+                dict.fromkeys([*(str(r["session_token"]) for r in ticket_evidence[:3]), *error_sessions[:3]])
+            )
             with immediate_tx(conn):
                 conn.execute(
                     """
@@ -152,8 +218,8 @@ def generate_improvement_proposals(conn: sqlite3.Connection) -> list[dict[str, A
                     (
                         prop_id,
                         now_ist_iso(),
-                        "Hinglish relative-date read-back disambiguation",
-                        json.dumps([r["session_token"] for r in handoff_rows[:3]]),
+                        "Hinglish relative-date read-back & escalation recovery",
+                        json.dumps(evidence_refs),
                         json.dumps(diff),
                         json.dumps(reg_test),
                         0.85,
@@ -169,17 +235,78 @@ def generate_improvement_proposals(conn: sqlite3.Connection) -> list[dict[str, A
         item["proposed_diff"] = json.loads(item.pop("proposed_diff_json"))
         item["generated_test"] = json.loads(item.pop("generated_test_json"))
         item["previous_snapshot"] = json.loads(item.pop("previous_snapshot_json"))
+        item["validation"] = validate_proposal(conn, str(item["id"]))
         proposals.append(item)
     return proposals
 
 
+def validate_proposal(conn: sqlite3.Connection, proposal_id: str) -> dict[str, Any]:
+    """Validate a draft improvement proposal for safety, schema integrity, and regression coverage before applying."""
+    row = conn.execute("SELECT * FROM improvement_proposals WHERE id = ?", (proposal_id,)).fetchone()
+    if not row:
+        return {"ok": False, "error": "NOT_FOUND", "valid": False, "checks": [], "errors": ["Proposal not found"]}
+
+    diff = json.loads(row["proposed_diff_json"])
+    reg_test = json.loads(row["generated_test_json"])
+    after_text = str(diff.get("after") or "").strip()
+    before_text = str(diff.get("before") or "").strip()
+    errors: list[str] = []
+    checks: list[str] = []
+
+    if len(after_text) < 12 or after_text == before_text:
+        errors.append("Draft diff must introduce non-empty content distinct from current configuration.")
+    else:
+        checks.append("non_empty_diff")
+
+    if _UNSAFE_PROPOSAL_PATTERN.search(after_text):
+        errors.append("Clinical/security safety violation detected in proposed draft text.")
+    else:
+        checks.append("clinical_safety_guard")
+
+    has_expected = bool(reg_test.get("expected_source_id") or reg_test.get("expected_behavior"))
+    if not (reg_test.get("id") and reg_test.get("scenario") and has_expected):
+        errors.append("Generated regression test case is missing required scenario/assertion fields.")
+    else:
+        checks.append("regression_test_present")
+
+    if row["target_type"] == "kb_fact":
+        if not (diff.get("source_id") and diff.get("title")):
+            errors.append("KB draft missing source_id or title.")
+        else:
+            checks.append("dry_run_kb_schema_ok")
+    elif row["target_type"] == "prompt_policy":
+        if len(after_text) > 1200:
+            errors.append("Prompt addendum exceeds safe 1200-char latency budget.")
+        else:
+            checks.append("dry_run_policy_budget_ok")
+    else:
+        errors.append(f"Unsupported proposal target_type: {row['target_type']}")
+
+    return {
+        "ok": True,
+        "proposal_id": proposal_id,
+        "valid": len(errors) == 0,
+        "checks": checks,
+        "errors": errors,
+    }
+
+
 def approve_proposal(conn: sqlite3.Connection, proposal_id: str) -> dict[str, Any]:
-    """Promote a DRAFT improvement proposal after explicit human operator approval."""
+    """Promote a DRAFT improvement proposal after safe validation and explicit human operator approval."""
     row = conn.execute("SELECT * FROM improvement_proposals WHERE id = ?", (proposal_id,)).fetchone()
     if not row:
         return {"ok": False, "error": "NOT_FOUND"}
     if row["status"] == "APPROVED":
         return {"ok": True, "status": "APPROVED", "proposal_id": proposal_id}
+
+    validation = validate_proposal(conn, proposal_id)
+    if not validation.get("valid"):
+        return {
+            "ok": False,
+            "error": "VALIDATION_FAILED",
+            "proposal_id": proposal_id,
+            "details": validation.get("errors", []),
+        }
 
     diff = json.loads(row["proposed_diff_json"])
     now = now_ist_iso()

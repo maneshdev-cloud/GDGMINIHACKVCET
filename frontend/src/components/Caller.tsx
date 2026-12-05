@@ -8,24 +8,29 @@ import {
   useTranscriptions,
   useVoiceAssistant,
 } from "@livekit/components-react";
-import { ConnectionState, Participant, RoomEvent, Track, type TranscriptionSegment } from "livekit-client";
+import { ConnectionState, Participant, RemoteAudioTrack, RoomEvent, Track, type TranscriptionSegment } from "livekit-client";
 import {
   AlertTriangle,
+  ArrowDown,
   CalendarCheck2,
+  Check,
   ChevronRight,
   Globe,
   Mic,
   MicOff,
+  Pause,
   Phone,
   PhoneOff,
+  Play,
   RefreshCw,
   Send,
   ShieldCheck,
+  Stethoscope,
   Volume2,
   Wifi,
   X,
 } from "lucide-react";
-import type { AppointmentItem, CallEventItem } from "../App.tsx";
+import type { AppointmentItem, CallEventItem, DoctorProfileItem } from "../App.tsx";
 import {
   classifyMediaError,
   getInsecureContextIssue,
@@ -42,11 +47,13 @@ import { VoiceAurora } from "./ui/VoiceAurora.tsx";
 
 export interface TranscriptEntry {
   key: string;
+  segmentId?: string;
   speaker: "caller" | "agent";
   text: string;
   timestampMs: number;
   timeLabel: string;
   isFinal: boolean;
+  language?: string;
 }
 
 export interface CallEndedSummaryData {
@@ -59,6 +66,9 @@ interface CallerProps {
   connected: boolean;
   startingCall?: boolean;
   roomName: string | null;
+  sessionToken?: string | null;
+  callSecret?: string | null;
+  doctors?: DoctorProfileItem[];
   verifiedPatientId: string | null;
   verifiedPatientName?: string | null;
   callError: string | null;
@@ -118,11 +128,223 @@ function parseIsoMs(tsIso: string): number {
   return Number.isFinite(parsed) ? parsed : Date.now();
 }
 
+export type SupportedLangCode = "en" | "hi" | "mr" | "hinglish";
+
+const LANGUAGE_DISPLAY: Record<SupportedLangCode, { label: string; shortLabel: string }> = {
+  en: { label: "English", shortLabel: "EN" },
+  hi: { label: "हिन्दी (Hindi)", shortLabel: "हिन्दी" },
+  hinglish: { label: "Hinglish", shortLabel: "Hinglish" },
+  mr: { label: "मराठी (Marathi)", shortLabel: "मराठी" },
+};
+
+function normalizeLangCode(raw: unknown): SupportedLangCode | null {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (!v) return null;
+  if (v === "mr" || v === "mr-in" || v === "marathi") return "mr";
+  if (v === "hi" || v === "hi-in" || v === "hindi") return "hi";
+  if (v === "hinglish") return "hinglish";
+  if (v === "en" || v === "en-in" || v === "en-us" || v === "english") return "en";
+  return null;
+}
+
+const MR_DEVANAGARI_RE =
+  /[\u0933\u0972]|(?:^|\s)(?:मला|माझं|माझ्या|माझा|माझी|तुम्ही|तुमचं|आहे|नाही|हवं|हवी|पाहिजे|भेटेल|उद्या|सकाळी|संध्याकाळी|बुक|रद्द|बदल|कृपया|कधी|डॉक्टर|अपॉइंटमेंट|नोंदवायची)(?=$|\s|[.,?!।])/u;
+const MR_LATIN_RE =
+  /\b(?:mala|mazha|maza|mazi|tumhi|aahe|ahe|nahi|hava|pahije|udya|sakali|sandhyakali|krupaya|kadhi|bhetel)\b/i;
+const HINGLISH_LATIN_RE =
+  /\b(?:mujhe|mera|meri|chahiye|baje|kal|aaj|subah|shaam|karni|karna|kara|dijiye|hai|hain|nahi|haan|namaste|kripya|doctor\s+se|appointment\s+chahiye)\b/i;
+
+function detectDisplayLanguage(text: string, hint?: unknown): SupportedLangCode {
+  const explicit = normalizeLangCode(hint);
+  if (explicit) return explicit;
+  if (/[\u0900-\u097F]/.test(text)) {
+    return MR_DEVANAGARI_RE.test(text) ? "mr" : "hi";
+  }
+  if (MR_LATIN_RE.test(text)) return "mr";
+  if (HINGLISH_LATIN_RE.test(text)) return "hinglish";
+  return "en";
+}
+
+function deriveActiveLanguage(
+  polledEvents: CallEventItem[],
+  entries: TranscriptEntry[],
+  isLiveContext: boolean,
+): { code: SupportedLangCode; isDetected: boolean } {
+  for (let i = polledEvents.length - 1; i >= 0; i--) {
+    const ev = polledEvents[i];
+    if (ev.event_type === "language_detected" || ev.event_type === "transcript") {
+      const explicit = normalizeLangCode(ev.payload?.language);
+      if (explicit) return { code: explicit, isDetected: true };
+      const text = String(ev.payload?.text ?? "").trim();
+      if (text) return { code: detectDisplayLanguage(text), isDetected: true };
+    }
+  }
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const ent = entries[i];
+    const explicit = normalizeLangCode(ent.language);
+    if (explicit) return { code: explicit, isDetected: true };
+    if (ent.text.trim()) return { code: detectDisplayLanguage(ent.text), isDetected: true };
+  }
+  return { code: "en", isDetected: isLiveContext };
+}
+
+function mergeTranscriptEntries({
+  baseEntries,
+  polledEvents,
+  typedEntries,
+  preferStreamDedup,
+}: {
+  baseEntries: TranscriptEntry[];
+  polledEvents: CallEventItem[];
+  typedEntries: Array<{ key: string; text: string; timestampMs: number }>;
+  preferStreamDedup: boolean;
+}): TranscriptEntry[] {
+  const merged: TranscriptEntry[] = [...baseEntries];
+  const segIndexByKey = new Map<string, number>();
+  const consumedStreamIndices = new Set<number>();
+
+  merged.forEach((entry, idx) => {
+    if (entry.segmentId) {
+      segIndexByKey.set(`${entry.speaker}:${entry.segmentId}`, idx);
+    }
+  });
+
+  const hasStreamMatch = (speaker: "caller" | "agent", normText: string) => {
+    for (let i = 0; i < merged.length; i++) {
+      if (consumedStreamIndices.has(i) || merged[i].speaker !== speaker) continue;
+      if (preferStreamDedup && i >= baseEntries.length) continue;
+      const candidateNorm = normalizeTranscriptText(merged[i].text);
+      if (!candidateNorm || !normText) continue;
+      if (
+        candidateNorm === normText ||
+        (candidateNorm.length >= 6 && normText.includes(candidateNorm)) ||
+        (normText.length >= 6 && candidateNorm.includes(normText))
+      ) {
+        consumedStreamIndices.add(i);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const matchedCallerNorms: string[] = [];
+  const seenUnkeyedNorms = new Set(
+    preferStreamDedup ? [] : merged.map((m) => `${m.speaker}:${normalizeTranscriptText(m.text)}`),
+  );
+
+  for (const ev of polledEvents) {
+    if (ev.event_type !== "transcript") continue;
+    const text = String(ev.payload?.text ?? "").trim();
+    if (!text) continue;
+
+    const speaker: "caller" | "agent" = ev.payload?.role === "assistant" ? "agent" : "caller";
+    const normText = normalizeTranscriptText(text);
+    const segRaw = ev.payload?.segment_id;
+    const segId = typeof segRaw === "string" && segRaw.trim() ? segRaw.trim() : null;
+    const isFinal = ev.payload?.final !== false;
+    const language = detectDisplayLanguage(text, ev.payload?.language);
+    const ts = parseIsoMs(ev.ts_iso);
+
+    if (speaker === "caller") {
+      matchedCallerNorms.push(normText);
+    }
+
+    if (segId) {
+      const segMapKey = `${speaker}:${segId}`;
+      const existingIdx = segIndexByKey.get(segMapKey);
+      if (existingIdx !== undefined) {
+        const prev = merged[existingIdx];
+        if (prev.isFinal && !isFinal) {
+          continue;
+        }
+        const nextText = !isFinal && prev.text.length > text.length ? prev.text : text;
+        merged[existingIdx] = {
+          ...prev,
+          text: nextText,
+          isFinal: prev.isFinal || isFinal,
+          language,
+        };
+        if (isFinal) {
+          seenUnkeyedNorms.add(`${speaker}:${normalizeTranscriptText(nextText)}`);
+        }
+        continue;
+      }
+
+      if (preferStreamDedup && isFinal && hasStreamMatch(speaker, normText)) {
+        continue;
+      }
+
+      merged.push({
+        key: `seg-${speaker}-${segId}`,
+        segmentId: segId,
+        speaker,
+        text,
+        timestampMs: ts,
+        timeLabel: ev.ts_iso?.slice(11, 19) || formatTimeLabel(ts),
+        isFinal,
+        language,
+      });
+      segIndexByKey.set(segMapKey, merged.length - 1);
+      if (isFinal) {
+        seenUnkeyedNorms.add(`${speaker}:${normText}`);
+      }
+      continue;
+    }
+
+    if (preferStreamDedup) {
+      if (hasStreamMatch(speaker, normText)) {
+        continue;
+      }
+    } else {
+      const normKey = `${speaker}:${normText}`;
+      if (seenUnkeyedNorms.has(normKey)) {
+        continue;
+      }
+      seenUnkeyedNorms.add(normKey);
+    }
+
+    merged.push({
+      key: `ev-${ev.id}-${ev.turn_id}-${speaker}`,
+      speaker,
+      text,
+      timestampMs: ts,
+      timeLabel: ev.ts_iso?.slice(11, 19) || formatTimeLabel(ts),
+      isFinal,
+      language,
+    });
+  }
+
+  const unusedCallerNorms = [...matchedCallerNorms];
+  for (const typed of typedEntries) {
+    const normTyped = normalizeTranscriptText(typed.text);
+    const matchIdx = unusedCallerNorms.indexOf(normTyped);
+    if (matchIdx !== -1) {
+      unusedCallerNorms.splice(matchIdx, 1);
+      continue;
+    }
+    const normKey = `caller:${normTyped}`;
+    if (!preferStreamDedup && seenUnkeyedNorms.has(normKey)) continue;
+    seenUnkeyedNorms.add(normKey);
+    merged.push({
+      key: typed.key,
+      speaker: "caller",
+      text: typed.text,
+      timestampMs: typed.timestampMs,
+      timeLabel: formatTimeLabel(typed.timestampMs),
+      isFinal: true,
+      language: detectDisplayLanguage(typed.text),
+    });
+  }
+
+  return merged.sort((a, b) => a.timestampMs - b.timestampMs);
+}
+
 function derivePillState(
   agentState: string,
   events: CallEventItem[],
   hasAudioTrack: boolean,
   isReconnecting = false,
+  isOnHold = false,
 ): PillViewState {
   if (isReconnecting) {
     return {
@@ -136,15 +358,29 @@ function derivePillState(
     };
   }
 
+  if (isOnHold) {
+    return {
+      label: "On Hold",
+      colors: RECOVERY_GOLD_PALETTE,
+      speed: 0.25,
+      active: true,
+      dots: false,
+      shimmer: false,
+      ariaLabel: "Voice call is on hold",
+    };
+  }
+
   const maxTurnId = events.reduce((max, ev) => (ev.turn_id > max ? ev.turn_id : max), -1);
   const turnEvents = maxTurnId >= 0 ? events.filter((ev) => ev.turn_id === maxTurnId) : [];
 
-  // HARD RULE: Never show "Booking verified" unless current turn has a db_verified === true receipt.
-  const hasTurnDbReceipt = turnEvents.some((ev) => {
+  // HARD RULE: Never show verified mutation outcomes unless current turn has a db_verified === true receipt.
+  let verifiedReceiptEv: CallEventItem | null = null;
+  for (let i = turnEvents.length - 1; i >= 0; i--) {
+    const ev = turnEvents[i];
     if (ev.event_type === "tool_result") {
       const toolName = String(ev.payload?.tool ?? "");
       const out = (ev.payload?.output ?? {}) as Record<string, unknown>;
-      return (
+      if (
         out.db_verified === true &&
         (toolName === "book_appointment" ||
           toolName === "reschedule_appointment" ||
@@ -154,13 +390,19 @@ function derivePillState(
           out.operation === "book" ||
           out.operation === "reschedule" ||
           out.operation === "cancel")
-      );
-    }
-    return (
+      ) {
+        verifiedReceiptEv = ev;
+        break;
+      }
+    } else if (
       (ev.event_type === "db_verified" || ev.event_type === "reconciled") &&
       ev.payload?.db_verified === true
-    );
-  });
+    ) {
+      verifiedReceiptEv = ev;
+      break;
+    }
+  }
+  const hasTurnDbReceipt = verifiedReceiptEv !== null;
 
   if (
     agentState === "connecting" ||
@@ -190,7 +432,34 @@ function derivePillState(
     };
   }
 
-  if (hasTurnDbReceipt) {
+  if (hasTurnDbReceipt && verifiedReceiptEv) {
+    const recTool = String(verifiedReceiptEv.payload?.tool ?? "");
+    const recOut = (
+      verifiedReceiptEv.event_type === "tool_result" ? verifiedReceiptEv.payload?.output : verifiedReceiptEv.payload
+    ) as Record<string, unknown>;
+    const recOp = String(recOut?.operation ?? "");
+    if (recOp === "cancel" || recTool === "cancel_appointment") {
+      return {
+        label: "Appointment cancelled",
+        colors: RECOVERY_GOLD_PALETTE,
+        speed: 0.4,
+        active: true,
+        dots: false,
+        shimmer: true,
+        ariaLabel: "Appointment cancelled in clinic records",
+      };
+    }
+    if (recOp === "reschedule" || recTool === "reschedule_appointment") {
+      return {
+        label: "Appointment rescheduled",
+        colors: EMERALD_PALETTE,
+        speed: 0.45,
+        active: true,
+        dots: false,
+        shimmer: true,
+        ariaLabel: "Appointment rescheduled in clinic records",
+      };
+    }
     return {
       label: "Booking verified",
       colors: EMERALD_PALETTE,
@@ -262,16 +531,16 @@ function derivePillState(
   }
 
   if (agentState === "thinking") {
-    const toolName = String(latestToolEv?.payload?.tool ?? "");
+    const toolName = String(latestStateChange?.payload?.tool ?? latestToolEv?.payload?.tool ?? "");
     if (toolName === "list_available_slots") {
       return {
-        label: "Searching slots",
+        label: "Checking slots",
         colors: COOL_TEAL_INDIGO,
         speed: 1.6,
         active: true,
         dots: true,
         shimmer: true,
-        ariaLabel: "Searching available slots",
+        ariaLabel: "Checking available slots",
       };
     }
     if (toolName === "search_business_facts") {
@@ -298,18 +567,18 @@ function derivePillState(
     }
     if (toolName === "reschedule_appointment") {
       return {
-        label: "Updating booking",
+        label: "Rescheduling",
         colors: WARM_PALETTE,
         speed: 1.3,
         active: true,
         dots: true,
         shimmer: true,
-        ariaLabel: "Updating booking",
+        ariaLabel: "Rescheduling appointment",
       };
     }
     if (toolName === "cancel_appointment") {
       return {
-        label: "Cancelling",
+        label: "Cancelling appointment",
         colors: WARM_PALETTE,
         speed: 1.3,
         active: true,
@@ -352,18 +621,43 @@ function derivePillState(
 
 const MULTILINGUAL_LABELS = ["English", "हिन्दी (Hindi)", "Hinglish", "मराठी (Marathi)"];
 
-function LanguageMarqueeRow() {
+function LanguageStatusRow({
+  polledEvents,
+  entries,
+  isLiveContext,
+}: {
+  polledEvents: CallEventItem[];
+  entries: TranscriptEntry[];
+  isLiveContext: boolean;
+}) {
+  const activeLang = deriveActiveLanguage(polledEvents, entries, isLiveContext);
+  const langInfo = LANGUAGE_DISPLAY[activeLang.code];
+
   return (
     <div className="voice-language-row">
       <div
-        className="lang-marquee-chip"
+        className="active-lang-pill"
+        data-lang={activeLang.code}
+        data-testid="active-language-pill"
+        role="status"
+        aria-live="polite"
+        aria-label={`Active conversation language: ${langInfo.label}`}
+      >
+        <span className="active-lang-dot" aria-hidden="true" />
+        <Globe size={13} aria-hidden="true" />
+        <span className="active-lang-text">
+          {activeLang.isDetected ? langInfo.label : `Auto · ${langInfo.label}`}
+        </span>
+      </div>
+
+      <div
+        className="lang-marquee-chip desktop-only-control"
         aria-label="Supported languages: English, Hindi, Hinglish, Marathi"
       >
         <TextMarquee
           speed={1.4}
           itemHeight={32}
           height={32}
-          prefix={<Globe size={13} color="#2dd4bf" aria-hidden="true" />}
           suffix={
             <span style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-muted)", lineHeight: 1.2 }}>
               Supported
@@ -378,7 +672,7 @@ function LanguageMarqueeRow() {
                 fontWeight: 600,
                 color: "var(--ink-primary)",
                 letterSpacing: "0.005em",
-                lineHeight: 1.35,
+                lineHeight: 1.45,
               }}
             >
               {lang}
@@ -386,7 +680,6 @@ function LanguageMarqueeRow() {
           ))}
         </TextMarquee>
       </div>
-      <span className="lang-marquee-caption">Auto-detects spoken language &amp; accents</span>
     </div>
   );
 }
@@ -637,65 +930,326 @@ function CallSummaryCard({
   );
 }
 
+const DOCTOR_SPEECH_TRIGGER_RE =
+  /\b(?:which\s+doctor|prefer\s+dr|select\s+(?:a\s+)?doctor|tap\s+a\s+doctor|kaun\s*se?\s+doctor|kon\s*se?\s+doctor|kis\s+doctor)\b|(?:mehta.*sharma)|(?:general\s+physician.*specialist)/i;
+
+function shouldEventShowDoctorCards(ev: CallEventItem): boolean {
+  if (ev.event_type === "doctor_cards") return true;
+  if (ev.event_type === "tool_result") {
+    const tool = String(ev.payload?.tool ?? "");
+    if (tool === "list_doctors") return true;
+    if (tool === "list_available_slots") {
+      const out = (ev.payload?.output ?? {}) as Record<string, unknown>;
+      const slots = Array.isArray(out.slots) ? out.slots : [];
+      const docIds = new Set(
+        slots
+          .map((s) => (s && typeof s === "object" ? String((s as Record<string, unknown>).doctor_id ?? "") : ""))
+          .filter(Boolean),
+      );
+      if (docIds.size >= 2 || out.exact_match === false) return true;
+    }
+  }
+  return false;
+}
+
+function DoctorSelectionCardsDeck({
+  deckKey,
+  doctors,
+  selectedDoctorId,
+  onSelect,
+}: {
+  deckKey: string;
+  doctors: DoctorProfileItem[];
+  selectedDoctorId?: string;
+  onSelect: (doc: DoctorProfileItem, deckKey: string) => void;
+}) {
+  if (!doctors.length) return null;
+  return (
+    <div className="chat-doctor-deck" role="group" aria-label="Interactive clinic doctor options">
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 650, color: "#5eead4" }}>
+          <Stethoscope size={13} aria-hidden="true" />
+          Choose your doctor — tap to select or speak naturally
+        </span>
+      </div>
+
+      <div className="chat-doctor-grid">
+        {doctors.slice(0, 3).map((doc) => {
+          const isSpecialist =
+            (doc.role_type || doc.specialty || "").toLowerCase().includes("specialist");
+          const roleLabel = isSpecialist ? "Specialist" : "General Physician (MD)";
+          const isSelected = selectedDoctorId === doc.id;
+          return (
+            <div key={`${deckKey}-${doc.id}`} className={`chat-doctor-card ${isSelected ? "selected" : ""}`}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6 }}>
+                  <strong style={{ fontSize: 13, color: "var(--ink-primary)", lineHeight: 1.3 }}>{doc.name}</strong>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <span className={`doc-role-badge ${isSpecialist ? "specialist" : ""}`}>{roleLabel}</span>
+                  <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    ₹{doc.fee_inr}
+                  </span>
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.4 }}>
+                  {doc.bio_short || doc.default_service || doc.specialty}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className={`chat-doctor-select-btn ${isSelected ? "selected" : ""}`}
+                onClick={() => onSelect(doc, deckKey)}
+                aria-pressed={isSelected}
+                aria-label={`Select ${doc.name}`}
+              >
+                {isSelected && <Check size={13} aria-hidden="true" />}
+                {isSelected ? "Selected" : "Select"}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function TranscriptFeed({
   entries,
   emptyTitle,
   emptySubtitle,
-  boxRef,
-  endRef,
+  doctors = [],
+  polledEvents = [],
+  selectedDecks = {},
+  onSelectDoctorCard,
 }: {
   entries: TranscriptEntry[];
   emptyTitle: string;
   emptySubtitle: string;
-  boxRef?: React.RefObject<HTMLDivElement>;
-  endRef: React.RefObject<HTMLDivElement>;
+  doctors?: DoctorProfileItem[];
+  polledEvents?: CallEventItem[];
+  selectedDecks?: Record<string, string>;
+  onSelectDoctorCard?: (doc: DoctorProfileItem, deckKey: string) => void;
 }) {
-  return (
-    <div
-      ref={boxRef}
-      className="transcript-stream"
-      role="log"
-      aria-live="polite"
-      aria-label="Live conversation transcript"
-    >
-      {entries.length === 0 ? (
-        <div className="transcript-empty-stage">
-          <AcousticStageIllustration />
-          <div style={{ fontWeight: 650, fontSize: 14.5, color: "var(--ink-primary)" }}>{emptyTitle}</div>
-          <div style={{ fontSize: 13, color: "var(--ink-muted)", lineHeight: 1.5 }}>{emptySubtitle}</div>
+  const internalBoxRef = useRef<HTMLDivElement>(null);
+  const innerListRef = useRef<HTMLDivElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+  const isUserNearBottomRef = useRef<boolean>(true);
+  const metricsRef = useRef<{ top: number; height: number; client: number }>({ top: 0, height: 0, client: 0 });
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
+
+  const pinToBottomSync = (box: HTMLDivElement) => {
+    box.scrollTop = box.scrollHeight;
+    isUserNearBottomRef.current = true;
+    setShowJumpLatest(false);
+    metricsRef.current = { top: box.scrollTop, height: box.scrollHeight, client: box.clientHeight };
+  };
+
+  const scrollToBottom = (behavior: ScrollBehavior = "auto") => {
+    const box = internalBoxRef.current;
+    if (!box || box.clientHeight === 0) return;
+    isUserNearBottomRef.current = true;
+    setShowJumpLatest(false);
+    if (behavior === "smooth" && typeof box.scrollTo === "function") {
+      box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+      metricsRef.current = { top: box.scrollHeight - box.clientHeight, height: box.scrollHeight, client: box.clientHeight };
+    } else {
+      pinToBottomSync(box);
+    }
+  };
+
+  const handleScroll = () => {
+    const box = internalBoxRef.current;
+    if (!box || box.clientHeight === 0) return;
+    const prev = metricsRef.current;
+    const distanceFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
+    const layoutChanged = box.scrollHeight !== prev.height || box.clientHeight !== prev.client;
+    const userScrolledUp = box.scrollTop < prev.top - 2;
+
+    if (isUserNearBottomRef.current && layoutChanged && !userScrolledUp && distanceFromBottom > 80) {
+      pinToBottomSync(box);
+      return;
+    }
+
+    const near = distanceFromBottom <= 80;
+    isUserNearBottomRef.current = near;
+    setShowJumpLatest(!near && box.scrollHeight > box.clientHeight + 24);
+    metricsRef.current = { top: box.scrollTop, height: box.scrollHeight, client: box.clientHeight };
+  };
+
+  useEffect(() => {
+    const inner = innerListRef.current;
+    const box = internalBoxRef.current;
+    if (!box || typeof ResizeObserver === "undefined") return;
+    const syncLayoutScroll = () => {
+      if (box.clientHeight === 0) return;
+      if (isUserNearBottomRef.current) {
+        pinToBottomSync(box);
+      } else {
+        const distanceFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
+        setShowJumpLatest(distanceFromBottom > 80 && box.scrollHeight > box.clientHeight + 24);
+        metricsRef.current = { top: box.scrollTop, height: box.scrollHeight, client: box.clientHeight };
+      }
+    };
+    const observer = new ResizeObserver(syncLayoutScroll);
+    if (inner) observer.observe(inner);
+    observer.observe(box);
+    window.addEventListener("resize", syncLayoutScroll);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", syncLayoutScroll);
+    };
+  }, []);
+
+  const lastEntry = entries[entries.length - 1];
+  const scrollTriggerSig = `${entries.length}:${lastEntry?.key ?? ""}:${lastEntry?.text.length ?? 0}:${lastEntry?.isFinal ?? true}:${polledEvents.length}`;
+  useEffect(() => {
+    if (isUserNearBottomRef.current) {
+      scrollToBottom("auto");
+    }
+  }, [scrollTriggerSig]);
+
+  const triggerEvents = polledEvents.filter(shouldEventShowDoctorCards);
+  const triggerEventMs = triggerEvents.map((e) => parseIsoMs(e.ts_iso));
+  const usedEventIndices = new Set<number>();
+
+  const renderedNodes: React.ReactNode[] = [];
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx];
+    const langCode = detectDisplayLanguage(entry.text, entry.language);
+    const langShort = LANGUAGE_DISPLAY[langCode].shortLabel;
+
+    let attachedDeckKey: string | null = null;
+    if (entry.speaker === "agent" && DOCTOR_SPEECH_TRIGGER_RE.test(entry.text)) {
+      attachedDeckKey = `speech-${entry.key}`;
+    }
+    if (entry.speaker === "agent") {
+      for (let ei = 0; ei < triggerEventMs.length; ei++) {
+        if (usedEventIndices.has(ei)) continue;
+        const evMs = triggerEventMs[ei];
+        const belongsToThisTurn =
+          evMs >= entry.timestampMs - 15000 &&
+          (evMs <= entry.timestampMs + 2500 || idx === entries.length - 1);
+        if (belongsToThisTurn) {
+          usedEventIndices.add(ei);
+          if (!attachedDeckKey) {
+            attachedDeckKey = `ev-${triggerEvents[ei].id}`;
+          }
+        }
+      }
+    }
+
+    renderedNodes.push(
+      <div
+        key={entry.key}
+        data-segment-id={entry.segmentId ?? entry.key}
+        data-speaker={entry.speaker}
+        data-final={entry.isFinal ? "true" : "false"}
+        data-lang={langCode}
+        className={`msg-row ${entry.speaker === "caller" ? "caller" : "agent"}${entry.isFinal ? "" : " streaming"}`}
+      >
+        <div className="msg-meta">
+          {!entry.isFinal && <span className="vd-live-dot" aria-hidden="true" />}
+          <span className={`msg-author ${entry.speaker === "agent" ? "agent" : "caller"}`}>
+            {entry.speaker === "agent" ? "VeriDesk" : "You"}
+          </span>
+          <span className="msg-lang-tag">{langShort}</span>
+          <span className="msg-time">
+            {!entry.isFinal ? "Live… · " : ""}
+            {entry.timeLabel}
+          </span>
         </div>
-      ) : (
-        entries.map((entry) => (
-          <div
-            key={entry.key}
-            className={`msg-row ${entry.speaker === "caller" ? "caller" : "agent"}${entry.isFinal ? "" : " streaming"}`}
-          >
-            <div className="msg-meta">
-              <span className={`msg-author ${entry.speaker === "agent" ? "agent" : "caller"}`}>
-                {entry.speaker === "agent" ? "VeriDesk" : "You"}
-              </span>
-              <span className="msg-time">
-                {!entry.isFinal ? "Live… · " : ""}
-                {entry.timeLabel}
-              </span>
+        <div className="msg-body">
+          {entry.text}
+          {!entry.isFinal && <span className="vd-stream-cursor" aria-hidden="true" />}
+        </div>
+      </div>,
+    );
+
+    if (attachedDeckKey && doctors.length > 0 && onSelectDoctorCard) {
+      renderedNodes.push(
+        <DoctorSelectionCardsDeck
+          key={`deck-${attachedDeckKey}`}
+          deckKey={attachedDeckKey}
+          doctors={doctors}
+          selectedDoctorId={selectedDecks[attachedDeckKey]}
+          onSelect={onSelectDoctorCard}
+        />,
+      );
+    }
+  }
+
+  // If a doctor_cards or multi-doctor tool event occurred without any trailing assistant message yet, show deck cleanly at bottom.
+  const unmatchedEvents = triggerEvents.filter((_, i) => !usedEventIndices.has(i));
+  if (unmatchedEvents.length > 0 && doctors.length > 0 && onSelectDoctorCard) {
+    const tailEv = unmatchedEvents[unmatchedEvents.length - 1];
+    const tailKey = `tail-${tailEv.id}-${tailEv.turn_id}`;
+    renderedNodes.push(
+      <DoctorSelectionCardsDeck
+        key={`deck-${tailKey}`}
+        deckKey={tailKey}
+        doctors={doctors}
+        selectedDoctorId={selectedDecks[tailKey]}
+        onSelect={onSelectDoctorCard}
+      />,
+    );
+  }
+
+  return (
+    <div className="transcript-stage-wrap">
+      <div
+        ref={internalBoxRef}
+        className="transcript-stream"
+        role="log"
+        aria-live="polite"
+        aria-label="Live conversation transcript"
+        onScroll={handleScroll}
+      >
+        <div ref={innerListRef} className="transcript-inner-list">
+          {renderedNodes.length === 0 ? (
+            <div className="transcript-empty-stage">
+              <AcousticStageIllustration />
+              <div style={{ fontWeight: 650, fontSize: 14.5, color: "var(--ink-primary)" }}>{emptyTitle}</div>
+              <div style={{ fontSize: 13, color: "var(--ink-muted)", lineHeight: 1.5 }}>{emptySubtitle}</div>
             </div>
-            <div className="msg-body">
-              {entry.text}
-              {!entry.isFinal && <span className="vd-stream-cursor" aria-hidden="true" />}
-            </div>
-          </div>
-        ))
+          ) : (
+            renderedNodes
+          )}
+          <div ref={endRef} aria-hidden="true" style={{ height: 1, flexShrink: 0 }} />
+        </div>
+      </div>
+
+      {showJumpLatest && (
+        <button
+          type="button"
+          className="jump-latest-pill"
+          data-testid="jump-latest-pill"
+          onClick={() => {
+            const reduced =
+              typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            scrollToBottom(reduced ? "auto" : "smooth");
+          }}
+          aria-label="Jump to latest transcript message"
+        >
+          <ArrowDown size={13} aria-hidden="true" />
+          Jump to latest
+        </button>
       )}
-      <div ref={endRef} aria-hidden="true" style={{ height: 1, flexShrink: 0 }} />
     </div>
   );
 }
 
 export function Caller(props: CallerProps) {
   const [isMobile, setIsMobile] = useState(() => (typeof window !== "undefined" ? window.innerWidth < 768 : false));
-  const simBoxRef = useRef<HTMLDivElement>(null);
-  const simEndRef = useRef<HTMLDivElement>(null);
-  const prevSimSigRef = useRef<string>("");
+  const [simTyped, setSimTyped] = useState<Array<{ key: string; text: string; timestampMs: number }>>([]);
+  const [simSelectedDecks, setSimSelectedDecks] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (props.polledEvents.length === 0 && props.preservedTranscripts.length === 0) {
+      setSimTyped([]);
+      setSimSelectedDecks({});
+    }
+  }, [props.polledEvents.length, props.preservedTranscripts.length]);
 
   useEffect(() => {
     const onResize = () => setIsMobile(window.innerWidth < 768);
@@ -743,47 +1297,42 @@ export function Caller(props: CallerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const simTranscripts = useMemo<TranscriptEntry[]>(() => {
-    const merged: TranscriptEntry[] = [...props.preservedTranscripts];
-    const seenNorms = new Set(merged.map((m) => `${m.speaker}:${normalizeTranscriptText(m.text)}`));
+  const simTranscripts = useMemo<TranscriptEntry[]>(
+    () =>
+      mergeTranscriptEntries({
+        baseEntries: props.preservedTranscripts,
+        polledEvents: props.polledEvents,
+        typedEntries: simTyped,
+        preferStreamDedup: false,
+      }),
+    [props.polledEvents, props.preservedTranscripts, simTyped],
+  );
 
-    for (const ev of props.polledEvents) {
-      if (ev.event_type !== "transcript") continue;
-      const text = String(ev.payload?.text ?? "").trim();
-      if (!text) continue;
-      const speaker: "caller" | "agent" = ev.payload?.role === "assistant" ? "agent" : "caller";
-      const normKey = `${speaker}:${normalizeTranscriptText(text)}`;
-      if (seenNorms.has(normKey)) continue;
-      seenNorms.add(normKey);
-      const ts = parseIsoMs(ev.ts_iso);
-      merged.push({
-        key: `sim-ev-${ev.id}-${ev.turn_id}`,
-        speaker,
-        text,
-        timestampMs: ts,
-        timeLabel: ev.ts_iso?.slice(11, 19) || formatTimeLabel(ts),
-        isFinal: true,
-      });
-    }
-
-    return merged.sort((a, b) => a.timestampMs - b.timestampMs);
-  }, [props.polledEvents, props.preservedTranscripts]);
-
-  useEffect(() => {
-    if (props.connected) return;
-    const box = simBoxRef.current;
-    const last = simTranscripts[simTranscripts.length - 1];
-    const sig = `${simTranscripts.length}:${last?.key ?? ""}:${last?.text.length ?? 0}`;
-    if (sig !== prevSimSigRef.current) {
-      if (box) {
-        box.scrollTop = box.scrollHeight;
-      } else if (simEndRef.current) {
-        const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        simEndRef.current.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "end" });
+  const handleSimDoctorCardSelect = async (doc: DoctorProfileItem, deckKey: string) => {
+    const isSpec = (doc.role_type || doc.specialty || "").toLowerCase().includes("specialist");
+    const selectionText = `I'd like to select ${doc.name} (${isSpec ? "Specialist" : "General Physician MD"}).`;
+    const now = Date.now();
+    const selId = `${deckKey}-${doc.id}`;
+    setSimSelectedDecks((prev) => ({ ...prev, [deckKey]: doc.id }));
+    setSimTyped((prev) => [...prev, { key: `sim-doc-${now}`, text: selectionText, timestampMs: now }]);
+    if (props.sessionToken && props.callSecret) {
+      try {
+        await fetch(`/api/session/${props.sessionToken}/input`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: selectionText,
+            doctor_id: doc.id,
+            doctor_name: doc.name,
+            call_secret: props.callSecret,
+            selection_id: selId,
+          }),
+        });
+      } catch {
+        // Non-blocking in offline simulation preview
       }
-      prevSimSigRef.current = sig;
     }
-  }, [simTranscripts, props.connected]);
+  };
 
   if (!props.connected) {
     const hasEvents = props.polledEvents.length > 0;
@@ -855,7 +1404,7 @@ export function Caller(props: CallerProps) {
 
             <div className="voice-head-pill">
               <ThinkingPill
-                width={isMobile ? 154 : 212}
+                width={isMobile ? 168 : 224}
                 height={isMobile ? 34 : 38}
                 label={simPillState.label}
                 colors={simPillState.colors}
@@ -869,7 +1418,11 @@ export function Caller(props: CallerProps) {
             </div>
           </div>
 
-          <LanguageMarqueeRow />
+          <LanguageStatusRow
+            polledEvents={props.polledEvents}
+            entries={simTranscripts}
+            isLiveContext={hasEvents}
+          />
         </div>
 
         {!props.verifiedPatientId && (
@@ -902,8 +1455,10 @@ export function Caller(props: CallerProps) {
           entries={simTranscripts}
           emptyTitle="Ready for your voice call"
           emptySubtitle="Tap Start Voice Call below to speak in English, Hindi, Hinglish, or Marathi. Verified booking details appear live alongside your conversation."
-          boxRef={simBoxRef}
-          endRef={simEndRef}
+          doctors={props.doctors ?? []}
+          polledEvents={props.polledEvents}
+          selectedDecks={simSelectedDecks}
+          onSelectDoctorCard={(doc, key) => void handleSimDoctorCardSelect(doc, key)}
         />
 
         <VoiceAurora
@@ -931,6 +1486,9 @@ export function Caller(props: CallerProps) {
 }
 
 function ConnectedCaller({
+  sessionToken,
+  callSecret,
+  doctors = [],
   verifiedPatientId,
   verifiedPatientName,
   mediaIssue,
@@ -953,6 +1511,11 @@ function ConnectedCaller({
   const transcriptions = useTranscriptions();
   const { canPlayAudio, startAudio } = useAudioPlayback(room);
   const [retryingMic, setRetryingMic] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [isOnHold, setIsOnHold] = useState(false);
+  const [micBusy, setMicBusy] = useState(false);
+  const [holdBusy, setHoldBusy] = useState(false);
+  const wasMutedBeforeHoldRef = useRef(false);
 
   const micToggle = useTrackToggle({
     source: Track.Source.Microphone,
@@ -963,20 +1526,65 @@ function ConnectedCaller({
   });
   const [textInput, setTextInput] = useState("");
   const [localTyped, setLocalTyped] = useState<Array<{ key: string; text: string; timestampMs: number }>>([]);
+  const [selectedDoctorDecks, setSelectedDoctorDecks] = useState<Record<string, string>>({});
   const [liveSegments, setLiveSegments] = useState<
-    Record<string, { id: string; speaker: "caller" | "agent"; text: string; isFinal: boolean; timestampMs: number }>
+    Record<
+      string,
+      { id: string; speaker: "caller" | "agent"; text: string; isFinal: boolean; timestampMs: number; language?: string }
+    >
   >({});
   const [localMicStreamTrack, setLocalMicStreamTrack] = useState<MediaStreamTrack | null>(null);
   const [audioEnergy, setAudioEnergy] = useState(0);
   const [seedTranscripts] = useState<TranscriptEntry[]>(() => preservedTranscripts);
 
-  const transcriptBoxRef = useRef<HTMLDivElement>(null);
-  const transcriptEndRef = useRef<HTMLDivElement>(null);
   const segTimestampsRef = useRef<Map<string, number>>(new Map());
   const prevStateRef = useRef<string>(state);
   const turnEndAtRef = useRef<number | null>(null);
-  const prevEntriesLenRef = useRef<number>(0);
-  const prevScrollSigRef = useRef<string>("");
+
+  const applyRemoteAudioHold = (held: boolean) => {
+    const targetVolume = held ? 0 : 1;
+    if (room) {
+      for (const participant of room.remoteParticipants.values()) {
+        for (const pub of participant.audioTrackPublications.values()) {
+          const track = pub.track;
+          if (track instanceof RemoteAudioTrack || (track && typeof (track as RemoteAudioTrack).setVolume === "function")) {
+            (track as RemoteAudioTrack).setVolume(targetVolume);
+          }
+        }
+      }
+    }
+    const vaTrack = audioTrack?.publication?.track;
+    if (vaTrack && typeof (vaTrack as RemoteAudioTrack).setVolume === "function") {
+      (vaTrack as RemoteAudioTrack).setVolume(targetVolume);
+    }
+  };
+
+  useEffect(() => {
+    applyRemoteAudioHold(isOnHold);
+    if (!room) return;
+    const onTrackSub = () => applyRemoteAudioHold(isOnHold);
+    room.on(RoomEvent.TrackSubscribed, onTrackSub);
+    return () => {
+      room.off(RoomEvent.TrackSubscribed, onTrackSub);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room, isOnHold, audioTrack]);
+
+  useEffect(() => {
+    if (connectionState === ConnectionState.Disconnected) {
+      setIsMuted(false);
+      setIsOnHold(false);
+      wasMutedBeforeHoldRef.current = false;
+    }
+  }, [connectionState]);
+
+  useEffect(() => {
+    return () => {
+      setIsMuted(false);
+      setIsOnHold(false);
+      wasMutedBeforeHoldRef.current = false;
+    };
+  }, []);
 
   const isReconnecting =
     connectionState === ConnectionState.Reconnecting ||
@@ -1025,13 +1633,16 @@ function ConnectedCaller({
             (seg.firstReceivedTime || Date.now());
           segTimestampsRef.current.set(seg.id, ts);
           const isFinal = Boolean(seg.final);
-          if (!existing || existing.text !== text || existing.isFinal !== isFinal) {
+          const segLanguage = (seg as TranscriptionSegment & { language?: string }).language;
+          const nextLanguage = detectDisplayLanguage(text, segLanguage);
+          if (!existing || existing.text !== text || existing.isFinal !== isFinal || existing.language !== nextLanguage) {
             next[seg.id] = {
               id: seg.id,
               speaker,
               text,
               isFinal,
               timestampMs: ts,
+              language: nextLanguage,
             };
             changed = true;
           }
@@ -1085,6 +1696,14 @@ function ConnectedCaller({
     }
   };
 
+  const setLocalMicEnabled = async (enabled: boolean) => {
+    if (room?.localParticipant) {
+      await room.localParticipant.setMicrophoneEnabled(enabled, VOICE_AUDIO_CAPTURE_OPTIONS);
+    } else {
+      await micToggle.toggle(enabled, VOICE_AUDIO_CAPTURE_OPTIONS);
+    }
+  };
+
   const handleInCallRetryMic = async () => {
     setRetryingMic(true);
     try {
@@ -1093,7 +1712,9 @@ function ConnectedCaller({
         onMediaIssue(issue);
         return;
       }
-      await micToggle.toggle(true, VOICE_AUDIO_CAPTURE_OPTIONS);
+      if (!isOnHold && !isMuted) {
+        await setLocalMicEnabled(true);
+      }
       onMediaIssue(null);
     } catch (err) {
       onMediaIssue(classifyMediaError(err));
@@ -1103,15 +1724,73 @@ function ConnectedCaller({
   };
 
   const handleMicButtonClick = async () => {
+    if (micBusy || micToggle.pending) return;
     unlockWebAudio();
+    const nextMuted = !isMuted;
+    setMicBusy(true);
+    setIsMuted(nextMuted);
+    wasMutedBeforeHoldRef.current = nextMuted;
     try {
-      await micToggle.toggle(undefined, VOICE_AUDIO_CAPTURE_OPTIONS);
-      if (!micToggle.enabled) {
-        onMediaIssue(null);
+      if (!isOnHold) {
+        await setLocalMicEnabled(!nextMuted);
+        if (!nextMuted) {
+          onMediaIssue(null);
+        }
       }
     } catch (err) {
+      setIsMuted(!nextMuted);
+      wasMutedBeforeHoldRef.current = !nextMuted;
       onMediaIssue(classifyMediaError(err));
+    } finally {
+      setMicBusy(false);
     }
+  };
+
+  const publishCallHoldState = async (held: boolean) => {
+    if (!room) return;
+    try {
+      const packet = new TextEncoder().encode(JSON.stringify({ type: "call_hold", on_hold: held }));
+      await room.localParticipant.publishData(packet, { topic: "veridesk.user_input", reliable: true });
+    } catch {
+      // Non-blocking if room is disconnecting
+    }
+  };
+
+  const handleHoldButtonClick = async () => {
+    if (holdBusy) return;
+    unlockWebAudio();
+    const nextHold = !isOnHold;
+    setHoldBusy(true);
+    try {
+      if (nextHold) {
+        wasMutedBeforeHoldRef.current = isMuted;
+        setIsOnHold(true);
+        applyRemoteAudioHold(true);
+        await setLocalMicEnabled(false).catch(() => {});
+        await publishCallHoldState(true);
+      } else {
+        const shouldRestoreMic = !wasMutedBeforeHoldRef.current;
+        setIsOnHold(false);
+        setIsMuted(wasMutedBeforeHoldRef.current);
+        applyRemoteAudioHold(false);
+        if (shouldRestoreMic) {
+          await setLocalMicEnabled(true)
+            .then(() => onMediaIssue(null))
+            .catch((err) => onMediaIssue(classifyMediaError(err)));
+        }
+        await publishCallHoldState(false);
+      }
+    } finally {
+      setHoldBusy(false);
+    }
+  };
+
+  const handleEndCallClick = () => {
+    setIsMuted(false);
+    setIsOnHold(false);
+    wasMutedBeforeHoldRef.current = false;
+    applyRemoteAudioHold(false);
+    onEndCall();
   };
 
   const sendTextTurn = async (e: React.FormEvent) => {
@@ -1130,6 +1809,61 @@ function ConnectedCaller({
     }
   };
 
+  const handleDoctorCardSelect = async (doc: DoctorProfileItem, deckKey: string) => {
+    unlockWebAudio();
+    const isSpec = (doc.role_type || doc.specialty || "").toLowerCase().includes("specialist");
+    const selectionText = `I'd like to select ${doc.name} (${isSpec ? "Specialist" : "General Physician MD"}).`;
+    const now = Date.now();
+    const selId = `${deckKey}-${doc.id}`;
+    setSelectedDoctorDecks((prev) => ({ ...prev, [deckKey]: doc.id }));
+    setLocalTyped((prev) => [...prev, { key: `doc-sel-${now}`, text: selectionText, timestampMs: now }]);
+    turnEndAtRef.current = performance.now();
+
+    if (room) {
+      let sentViaData = false;
+      try {
+        const packet = new TextEncoder().encode(
+          JSON.stringify({
+            type: "doctor_selected",
+            doctor_id: doc.id,
+            doctor_name: doc.name,
+            text: selectionText,
+            selection_id: selId,
+          }),
+        );
+        await room.localParticipant.publishData(packet, { topic: "veridesk.user_input", reliable: true });
+        sentViaData = true;
+      } catch {
+        // Fall through to lk.chat text channel below
+      }
+      if (!sentViaData) {
+        try {
+          await room.localParticipant.sendText(selectionText, { topic: "lk.chat" });
+        } catch {
+          // Ignore send failures while disconnecting
+        }
+      }
+    }
+
+    if (sessionToken && callSecret) {
+      try {
+        await fetch(`/api/session/${sessionToken}/input`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: selectionText,
+            doctor_id: doc.id,
+            doctor_name: doc.name,
+            call_secret: callSecret,
+            selection_id: selId,
+          }),
+        });
+      } catch {
+        // Non-blocking audit log
+      }
+    }
+  };
+
   const transcriptEntries = useMemo<TranscriptEntry[]>(() => {
     const streamMap = new Map<string, TranscriptEntry>();
 
@@ -1138,11 +1872,13 @@ function ConnectedCaller({
       if (!trimmed) continue;
       streamMap.set(seg.id, {
         key: `stream-${seg.id}`,
+        segmentId: seg.id,
         speaker: seg.speaker,
         text: trimmed,
         timestampMs: seg.timestampMs,
         timeLabel: formatTimeLabel(seg.timestampMs),
         isFinal: seg.isFinal,
+        language: detectDisplayLanguage(trimmed, seg.language),
       });
     }
 
@@ -1167,115 +1903,33 @@ function ConnectedCaller({
         continue;
       }
 
+      const nextText = existing && !isFinal && existing.text.length > text.length ? existing.text : text;
       streamMap.set(segKey, {
         key: `stream-${segKey}`,
+        segmentId: segKey,
         speaker,
-        text: existing && !isFinal && existing.text.length > text.length ? existing.text : text,
+        text: nextText,
         timestampMs: ts,
         timeLabel: formatTimeLabel(ts),
         isFinal: Boolean(isFinal || existing?.isFinal),
+        language: detectDisplayLanguage(nextText, attrs["lk.language"]),
       });
     }
 
-    const merged: TranscriptEntry[] = [...seedTranscripts, ...Array.from(streamMap.values())];
-    const consumedIndices = new Set<number>();
-
-    const hasStreamMatch = (speaker: "caller" | "agent", normText: string) => {
-      for (let i = 0; i < merged.length; i++) {
-        if (consumedIndices.has(i) || merged[i].speaker !== speaker) continue;
-        const candidateNorm = normalizeTranscriptText(merged[i].text);
-        if (!candidateNorm || !normText) continue;
-        if (
-          candidateNorm === normText ||
-          (candidateNorm.length >= 6 && normText.includes(candidateNorm)) ||
-          (normText.length >= 6 && candidateNorm.includes(normText))
-        ) {
-          consumedIndices.add(i);
-          return true;
-        }
-      }
-      return false;
-    };
-
-    const eventTranscripts = polledEvents.filter((ev) => ev.event_type === "transcript");
-    const matchedLocalNorms: string[] = [];
-
-    for (const ev of eventTranscripts) {
-      const text = String(ev.payload?.text ?? "").trim();
-      if (!text) continue;
-      const speaker: "caller" | "agent" = ev.payload?.role === "assistant" ? "agent" : "caller";
-      const normText = normalizeTranscriptText(text);
-
-      if (speaker === "caller") {
-        matchedLocalNorms.push(normText);
-      }
-
-      if (hasStreamMatch(speaker, normText)) {
-        continue;
-      }
-
-      const ts = parseIsoMs(ev.ts_iso);
-      merged.push({
-        key: `ev-${ev.id}-${ev.turn_id}-${speaker}`,
-        speaker,
-        text,
-        timestampMs: ts,
-        timeLabel: ev.ts_iso?.slice(11, 19) || formatTimeLabel(ts),
-        isFinal: true,
-      });
-    }
-
-    const unusedLocalNorms = [...matchedLocalNorms];
-    for (const typed of localTyped) {
-      const normTyped = normalizeTranscriptText(typed.text);
-      const matchIdx = unusedLocalNorms.indexOf(normTyped);
-      if (matchIdx !== -1) {
-        unusedLocalNorms.splice(matchIdx, 1);
-        continue;
-      }
-      merged.push({
-        key: typed.key,
-        speaker: "caller",
-        text: typed.text,
-        timestampMs: typed.timestampMs,
-        timeLabel: formatTimeLabel(typed.timestampMs),
-        isFinal: true,
-      });
-    }
-
-    return merged.sort((a, b) => a.timestampMs - b.timestampMs);
+    return mergeTranscriptEntries({
+      baseEntries: [...seedTranscripts, ...Array.from(streamMap.values())],
+      polledEvents,
+      typedEntries: localTyped,
+      preferStreamDedup: true,
+    });
   }, [seedTranscripts, liveSegments, transcriptions, polledEvents, localTyped]);
 
   useEffect(() => {
     onSnapshotTranscripts(transcriptEntries);
   }, [transcriptEntries, onSnapshotTranscripts]);
 
-  useEffect(() => {
-    const box = transcriptBoxRef.current;
-    if (!box) return;
-    const last = transcriptEntries[transcriptEntries.length - 1];
-    const sig = `${transcriptEntries.length}:${last?.key ?? ""}:${last?.text.length ?? 0}:${last?.isFinal ?? true}`;
-    const changed = sig !== prevScrollSigRef.current;
-    const addedNew = transcriptEntries.length > prevEntriesLenRef.current;
-    const hasStreaming = Boolean(last && !last.isFinal);
-    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 180;
-    const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (changed && (addedNew || hasStreaming || nearBottom)) {
-      if (transcriptEndRef.current) {
-        transcriptEndRef.current.scrollIntoView({
-          behavior: addedNew && !reduced ? "smooth" : "auto",
-          block: "end",
-        });
-      } else {
-        box.scrollTop = box.scrollHeight;
-      }
-    }
-    prevScrollSigRef.current = sig;
-    prevEntriesLenRef.current = transcriptEntries.length;
-  }, [transcriptEntries]);
-
-  const pillState = derivePillState(state, polledEvents, Boolean(audioTrack), isReconnecting);
-  const micEnabled = micToggle.enabled;
+  const pillState = derivePillState(state, polledEvents, Boolean(audioTrack), isReconnecting, isOnHold);
+  const micMutedForWave = isMuted || isOnHold || !micToggle.enabled;
   const remoteAgentStreamTrack = audioTrack?.publication?.track?.mediaStreamTrack ?? null;
   const telemetryPulseKey = `${polledEvents.length}:${state}`;
   const showAudioUnlockBanner =
@@ -1299,14 +1953,59 @@ function ConnectedCaller({
                   Verified: {verifiedPatientName ?? verifiedPatientId}
                 </span>
               ) : (
-                <span>{isReconnecting ? "Reconnecting voice link…" : "Live voice call active"}</span>
+                <span>
+                  {isReconnecting
+                    ? "Reconnecting voice link…"
+                    : isOnHold
+                      ? "Call on hold"
+                      : "Live voice call active"}
+                </span>
+              )}
+              {isOnHold && (
+                <span
+                  data-testid="call-hold-indicator"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    fontSize: 11,
+                    fontWeight: 600,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background: "rgba(245, 158, 11, 0.16)",
+                    border: "1px solid rgba(251, 191, 36, 0.4)",
+                    color: "#fde68a",
+                  }}
+                >
+                  On Hold
+                </span>
+              )}
+              {isMuted && !isOnHold && (
+                <span
+                  data-testid="mic-muted-indicator"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    fontSize: 11,
+                    fontWeight: 600,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background: "rgba(239, 68, 68, 0.14)",
+                    border: "1px solid rgba(248, 113, 113, 0.4)",
+                    color: "#fecaca",
+                  }}
+                >
+                  <MicOff size={11} aria-hidden="true" />
+                  Mic muted
+                </span>
               )}
             </div>
           </div>
 
           <div className="voice-head-pill">
             <ThinkingPill
-              width={isMobile ? 154 : 212}
+              width={isMobile ? 168 : 224}
               height={isMobile ? 34 : 38}
               label={pillState.label}
               colors={pillState.colors}
@@ -1320,7 +2019,11 @@ function ConnectedCaller({
           </div>
         </div>
 
-        <LanguageMarqueeRow />
+        <LanguageStatusRow
+          polledEvents={polledEvents}
+          entries={transcriptEntries}
+          isLiveContext={true}
+        />
       </div>
 
       {!verifiedPatientId && (
@@ -1378,8 +2081,10 @@ function ConnectedCaller({
         entries={transcriptEntries}
         emptyTitle="Listening…"
         emptySubtitle="Say hello or ask to book, reschedule, cancel, or check clinic timings."
-        boxRef={transcriptBoxRef}
-        endRef={transcriptEndRef}
+        doctors={doctors}
+        polledEvents={polledEvents}
+        selectedDecks={selectedDoctorDecks}
+        onSelectDoctorCard={(doc, key) => void handleDoctorCardSelect(doc, key)}
       />
 
       <form onSubmit={sendTextTurn} className="composer-bar">
@@ -1405,49 +2110,120 @@ function ConnectedCaller({
         </button>
       </form>
 
-      <VoiceAurora
-        active={connectionState === ConnectionState.Connected || Boolean(audioTrack) || polledEvents.length > 0}
-        voiceState={isReconnecting ? "reconnecting" : state}
-        telemetryPulseKey={telemetryPulseKey}
-        localStreamTrack={localMicStreamTrack}
-        remoteStreamTrack={remoteAgentStreamTrack}
-        micMuted={!micEnabled}
-        onEnergyChange={setAudioEnergy}
-      />
+      <div style={{ opacity: isOnHold ? 0.35 : 1, transition: "opacity 220ms ease" }}>
+        <VoiceAurora
+          active={!isOnHold && (connectionState === ConnectionState.Connected || Boolean(audioTrack) || polledEvents.length > 0)}
+          voiceState={isOnHold ? "idle" : isReconnecting ? "reconnecting" : state}
+          telemetryPulseKey={telemetryPulseKey}
+          localStreamTrack={localMicStreamTrack}
+          remoteStreamTrack={remoteAgentStreamTrack}
+          micMuted={micMutedForWave}
+          onEnergyChange={setAudioEnergy}
+        />
+      </div>
 
       <div className="voice-bottom-dock" role="region" aria-label="Active call controls">
-        <div className="voice-dock-wave desktop-only-control" aria-label="Voice wave display">
-          {isReconnecting ? (
-            <span style={{ color: "#fde68a", fontSize: 12.5 }}>Reconnecting…</span>
-          ) : audioTrack ? (
-            <BarVisualizer state={state} barCount={10} trackRef={audioTrack} style={{ height: 26, width: "100%" }} />
-          ) : (
-            <span style={{ color: "var(--ink-muted)", fontSize: 12.5 }}>Connecting…</span>
-          )}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: isMobile ? 8 : 10,
+            width: "100%",
+            minWidth: 0,
+          }}
+        >
+          <div className="voice-dock-wave desktop-only-control" aria-label="Voice wave display">
+            {isReconnecting ? (
+              <span style={{ color: "#fde68a", fontSize: 12.5 }}>Reconnecting…</span>
+            ) : isOnHold ? (
+              <span style={{ color: "#fde68a", fontSize: 12.5 }}>Paused · Call on hold</span>
+            ) : isMuted ? (
+              <span style={{ color: "#fecaca", fontSize: 12.5 }}>Mic muted · Agent audio live</span>
+            ) : audioTrack ? (
+              <BarVisualizer state={state} barCount={10} trackRef={audioTrack} style={{ height: 26, width: "100%" }} />
+            ) : (
+              <span style={{ color: "var(--ink-muted)", fontSize: 12.5 }}>Connecting…</span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="btn subtle"
+            onClick={() => void handleMicButtonClick()}
+            disabled={micBusy || micToggle.pending}
+            aria-pressed={isMuted}
+            aria-label={isMuted ? "Unmute microphone" : "Mute microphone"}
+            data-testid="call-mute-btn"
+            style={{
+              minHeight: 46,
+              minWidth: isMobile ? 0 : 106,
+              flex: isMobile ? "1 1 0" : "0 0 auto",
+              padding: isMobile ? "0 10px" : "0 16px",
+              fontWeight: 600,
+              whiteSpace: "nowrap",
+              touchAction: "manipulation",
+              ...(isMuted
+                ? {
+                    background: "rgba(239, 68, 68, 0.16)",
+                    borderColor: "rgba(248, 113, 113, 0.45)",
+                    color: "#fecaca",
+                  }
+                : {}),
+            }}
+          >
+            {isMuted ? <MicOff size={16} color="#f87171" aria-hidden="true" /> : <Mic size={16} color="#2dd4bf" aria-hidden="true" />}
+            {isMuted ? "Muted" : "Mute"}
+          </button>
+
+          <button
+            type="button"
+            className="btn subtle"
+            onClick={() => void handleHoldButtonClick()}
+            disabled={holdBusy}
+            aria-pressed={isOnHold}
+            aria-label={isOnHold ? "Resume call" : "Place call on hold"}
+            data-testid="call-hold-btn"
+            style={{
+              minHeight: 46,
+              minWidth: isMobile ? 0 : 106,
+              flex: isMobile ? "1 1 0" : "0 0 auto",
+              padding: isMobile ? "0 10px" : "0 16px",
+              fontWeight: 600,
+              whiteSpace: "nowrap",
+              touchAction: "manipulation",
+              ...(isOnHold
+                ? {
+                    background: "rgba(245, 158, 11, 0.18)",
+                    borderColor: "rgba(251, 191, 36, 0.5)",
+                    color: "#fde68a",
+                  }
+                : {}),
+            }}
+          >
+            {isOnHold ? <Play size={16} color="#fbbf24" aria-hidden="true" /> : <Pause size={16} color="#fbbf24" aria-hidden="true" />}
+            {isOnHold ? "Resume" : "Hold"}
+          </button>
+
+          <button
+            type="button"
+            className="btn danger voice-primary-cta"
+            onClick={handleEndCallClick}
+            aria-label="End Call"
+            data-testid="call-end-btn"
+            style={{
+              flex: isMobile ? "1.15 1 0" : "1 1 0",
+              minHeight: 46,
+              height: 46,
+              minWidth: isMobile ? 0 : 132,
+              maxWidth: isMobile ? undefined : 220,
+              whiteSpace: "nowrap",
+              touchAction: "manipulation",
+            }}
+          >
+            <PhoneOff size={17} aria-hidden="true" /> End Call
+          </button>
         </div>
-
-        <button
-          type="button"
-          className="btn subtle"
-          onClick={() => void handleMicButtonClick()}
-          disabled={micToggle.pending}
-          aria-pressed={!micEnabled}
-          aria-label={micEnabled ? "Mute microphone" : "Unmute microphone"}
-          style={{ minHeight: 48, minWidth: 104, padding: "0 16px", fontWeight: 600 }}
-        >
-          {micEnabled ? <Mic size={16} color="#2dd4bf" aria-hidden="true" /> : <MicOff size={16} color="#f87171" aria-hidden="true" />}
-          {micEnabled ? "Mute" : "Muted"}
-        </button>
-
-        <button
-          type="button"
-          className="btn danger voice-primary-cta"
-          onClick={onEndCall}
-          aria-label="End Call"
-          style={{ flex: 1, maxWidth: 280 }}
-        >
-          <PhoneOff size={18} aria-hidden="true" /> End Call
-        </button>
       </div>
     </section>
   );

@@ -92,6 +92,12 @@ async def test_live_10_scenarios_with_db_assertions(tmp_path: Path):
             return json.dumps(res)
 
         @function_tool
+        async def list_doctors() -> str:
+            res = {"doctors": svc.list_public_doctors()}
+            concierge_holder["agent"].record_tool_outcome("list_doctors", res)
+            return json.dumps(res)
+
+        @function_tool
         async def list_available_slots(service_or_doctor: str = "", date_hint: str = "") -> str:
             res = svc.list_available_slots(service_or_doctor=service_or_doctor, date_hint=date_hint)
             concierge_holder["agent"].record_tool_outcome("list_available_slots", res)
@@ -152,6 +158,7 @@ async def test_live_10_scenarios_with_db_assertions(tmp_path: Path):
 
         tools = [
             search_business_facts,
+            list_doctors,
             check_patient_by_phone,
             verify_caller,
             register_patient,

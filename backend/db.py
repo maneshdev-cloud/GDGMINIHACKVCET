@@ -147,7 +147,13 @@ CREATE TABLE IF NOT EXISTS doctors (
     name TEXT NOT NULL,
     specialty TEXT NOT NULL,
     default_service TEXT NOT NULL,
-    fee_inr INTEGER NOT NULL
+    fee_inr INTEGER NOT NULL,
+    qualification TEXT NOT NULL DEFAULT '',
+    license_number TEXT NOT NULL DEFAULT '',
+    license_valid_until TEXT NOT NULL DEFAULT '',
+    role_type TEXT NOT NULL DEFAULT 'General Physician (MD)',
+    bio_short TEXT NOT NULL DEFAULT '',
+    admin_password_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS slots (
@@ -241,11 +247,28 @@ CREATE TABLE IF NOT EXISTS handoff_tickets (
     intent TEXT NOT NULL,
     reason TEXT NOT NULL,
     summary_json TEXT NOT NULL,
-    status TEXT NOT NULL CHECK(status IN ('PENDING', 'ACCEPTED', 'CALLBACK_TICKET', 'CLOSED')),
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'RESOLVED', 'ACCEPTED', 'CALLBACK_TICKET', 'CLOSED')),
     operator_name TEXT,
     created_at TEXT NOT NULL,
     accepted_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS callback_tickets (
+    ticket_id TEXT PRIMARY KEY,
+    session_token TEXT NOT NULL,
+    patient_id TEXT,
+    patient_phone TEXT NOT NULL DEFAULT '',
+    patient_name TEXT NOT NULL DEFAULT 'Unverified Caller',
+    doctor_id TEXT NOT NULL DEFAULT 'DOC-MEHTA',
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('PENDING', 'RESOLVED')) DEFAULT 'PENDING',
+    source TEXT NOT NULL CHECK(source IN ('WAITLIST', 'LLM_FALLBACK', 'ESCALATION')) DEFAULT 'ESCALATION',
+    resolved_by TEXT,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_callback_doc_status ON callback_tickets(doctor_id, status, created_at);
 
 CREATE TABLE IF NOT EXISTS config_versions (
     version_id TEXT PRIMARY KEY,
@@ -289,6 +312,142 @@ SEED_DOCTORS = [
     ("DOC-SHARMA", "Dr. Rohan Sharma (MD)", "General Physician (MD) & Dental Care", "Dental Cleaning & Consultation", 600),
     ("DOC-NAIR", "Dr. Priya Nair (Specialist)", "Specialist · Diagnostics & Pathology", "Blood Panel & Specialist Consultation", 400),
 ]
+
+SEED_DOCTOR_METADATA: dict[str, dict[str, str]] = {
+    "DOC-MEHTA": {
+        "qualification": "MBBS, MD (General Medicine)",
+        "license_number": "MMC-2018-44921",
+        "license_valid_until": "2029-12-31",
+        "role_type": "General Physician (MD)",
+        "bio_short": "General consultations, seasonal fever, BP/diabetes management & routine checkups.",
+    },
+    "DOC-SHARMA": {
+        "qualification": "MBBS, MD (Internal Medicine) · BDS",
+        "license_number": "MMC-2019-51804",
+        "license_valid_until": "2029-12-31",
+        "role_type": "General Physician (MD)",
+        "bio_short": "General consultations (MD), preventive checkups & dental cleaning procedures.",
+    },
+    "DOC-NAIR": {
+        "qualification": "MBBS, DM (Pathology & Specialist Care)",
+        "license_number": "MMC-2016-33109",
+        "license_valid_until": "2029-12-31",
+        "role_type": "Specialist",
+        "bio_short": "Specialist consultations, complex diagnostics & fasting blood panels.",
+    },
+}
+
+# Salted PBKDF2-SHA256 digests only (zero plaintext credentials in source or SQLite; override via DOCTOR_ADMIN_PASSWORD).
+_DEFAULT_DOCTOR_PASS_HASHES: dict[str, str] = {
+    "DOC-MEHTA": "pbkdf2_sha256$100000$2b3e82c89f51e30d9f645582ad0c3118$45ce42040fdb580e5c38b3db72c01009d4e2632c83f98a577be071033d6393ef",
+    "DOC-SHARMA": "pbkdf2_sha256$100000$a4a43537d2cb223e060d7a1af0ec597c$bd316dc4c9a7ebbf409d7e91d3bd3522892458b6d5d7fe38e4f022d315213af7",
+    "DOC-NAIR": "pbkdf2_sha256$100000$be94fa1f3d3a65471fb078c485ee3ef5$d42fbeda0961450c0af8094ed28b57b992c833567ad254da3bc6213d2dd1ee5e",
+}
+
+
+def _resolve_doctor_seed_hash(doc_id: str) -> str:
+    env_pw = os.getenv("DOCTOR_ADMIN_PASSWORD", "").strip()
+    if env_pw and not env_pw.lower().startswith("your_"):
+        return hash_pin(env_pw)
+    return _DEFAULT_DOCTOR_PASS_HASHES.get(doc_id) or _DEFAULT_DOCTOR_PASS_HASHES["DOC-MEHTA"]
+
+
+def normalize_ticket_status(raw_status: str | None) -> str:
+    """Normalize primary ticket statuses to PENDING / RESOLVED, mapping legacy statuses cleanly to PENDING."""
+    st = str(raw_status or "").strip().upper()
+    if st in ("RESOLVED", "CLOSED"):
+        return "RESOLVED"
+    if st in ("PENDING", "CALLBACK TICKET", "CALLBACK_TICKET", "ACCEPTED", ""):
+        return "PENDING"
+    return "PENDING"
+
+
+def _migrate_doctors_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently add extended doctor credential columns on pre-existing SQLite databases."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(doctors)").fetchall()}
+    migrations = (
+        ("qualification", "TEXT NOT NULL DEFAULT ''"),
+        ("license_number", "TEXT NOT NULL DEFAULT ''"),
+        ("license_valid_until", "TEXT NOT NULL DEFAULT ''"),
+        ("role_type", "TEXT NOT NULL DEFAULT 'General Physician (MD)'"),
+        ("bio_short", "TEXT NOT NULL DEFAULT ''"),
+        ("admin_password_hash", "TEXT NOT NULL DEFAULT ''"),
+    )
+    with immediate_tx(conn):
+        for col_name, col_def in migrations:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE doctors ADD COLUMN {col_name} {col_def};")
+        rows = conn.execute("SELECT id, specialty, qualification, license_number, license_valid_until, role_type, bio_short, admin_password_hash FROM doctors").fetchall()
+        for row in rows:
+            did = row["id"]
+            meta = SEED_DOCTOR_METADATA.get(did, {})
+            qual = row["qualification"] or meta.get("qualification", "MBBS")
+            lic = row["license_number"] or meta.get("license_number", f"MMC-2020-{did[-4:]}")
+            lic_exp = row["license_valid_until"] or meta.get("license_valid_until", "2029-12-31")
+            role_t = row["role_type"] or meta.get("role_type", "Specialist" if "Specialist" in row["specialty"] else "General Physician (MD)")
+            bio = row["bio_short"] or meta.get("bio_short", row["specialty"])
+            pw_hash = row["admin_password_hash"] or _resolve_doctor_seed_hash(did)
+            conn.execute(
+                """
+                UPDATE doctors
+                SET qualification = ?, license_number = ?, license_valid_until = ?, role_type = ?, bio_short = ?, admin_password_hash = ?
+                WHERE id = ?
+                """,
+                (qual, lic, lic_exp, role_t, bio, pw_hash, did),
+            )
+
+
+def _migrate_tickets_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently normalize legacy ticket statuses and allow RESOLVED on handoff_tickets."""
+    with immediate_tx(conn):
+        ddl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'handoff_tickets'"
+        ).fetchone()
+        ddl_sql = str(ddl_row["sql"] or "") if ddl_row else ""
+        if ddl_sql and "'RESOLVED'" not in ddl_sql:
+            conn.execute(
+                """
+                CREATE TABLE handoff_tickets__new (
+                    id TEXT PRIMARY KEY,
+                    session_token TEXT NOT NULL REFERENCES call_sessions(session_token),
+                    patient_id TEXT,
+                    patient_verified INTEGER NOT NULL DEFAULT 0,
+                    intent TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING', 'RESOLVED', 'ACCEPTED', 'CALLBACK_TICKET', 'CLOSED')),
+                    operator_name TEXT,
+                    created_at TEXT NOT NULL,
+                    accepted_at TEXT
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO handoff_tickets__new (
+                    id, session_token, patient_id, patient_verified, intent, reason,
+                    summary_json, status, operator_name, created_at, accepted_at
+                )
+                SELECT id, session_token, patient_id, patient_verified, intent, reason,
+                       summary_json,
+                       CASE
+                           WHEN status IN ('CALLBACK TICKET', 'ACCEPTED') THEN 'PENDING'
+                           WHEN status = 'CLOSED' THEN 'RESOLVED'
+                           ELSE status
+                       END,
+                       operator_name, created_at, accepted_at
+                FROM handoff_tickets;
+                """
+            )
+            conn.execute("DROP TABLE handoff_tickets;")
+            conn.execute("ALTER TABLE handoff_tickets__new RENAME TO handoff_tickets;")
+
+        conn.execute(
+            "UPDATE callback_tickets SET status = 'PENDING' WHERE status IN ('CALLBACK TICKET', 'CALLBACK_TICKET', 'ACCEPTED');"
+        )
+        conn.execute(
+            "UPDATE handoff_tickets SET status = 'PENDING' WHERE status IN ('CALLBACK TICKET', 'ACCEPTED');"
+        )
 
 SEED_KB_FACTS = [
     (
@@ -391,6 +550,140 @@ def _build_seed_slots(base_date: datetime | None = None) -> list[tuple[str, str,
     return rows
 
 
+def _seed_initial_data(conn: sqlite3.Connection) -> None:
+    """Insert synthetic clinic patients, doctors, slots, KB entries, and sample tickets."""
+    profile = get_clinic_profile()
+    patients = [
+        (p[0], p[1], p[2], hash_pin(p[3]), p[4])
+        for p in profile.get("patients", SEED_PATIENTS)
+    ]
+    raw_doctors = profile.get("doctors", SEED_DOCTORS)
+    doctors = []
+    for d in raw_doctors:
+        did, dname, dspec, dsvc, dfee = d[:5]
+        meta = SEED_DOCTOR_METADATA.get(did, {})
+        doctors.append(
+            (
+                did,
+                dname,
+                dspec,
+                dsvc,
+                dfee,
+                meta.get("qualification", "MBBS"),
+                meta.get("license_number", f"MMC-2020-{did[-4:]}"),
+                meta.get("license_valid_until", "2029-12-31"),
+                meta.get("role_type", "Specialist" if "Specialist" in dspec else "General Physician (MD)"),
+                meta.get("bio_short", dspec),
+                _resolve_doctor_seed_hash(did),
+            )
+        )
+    kb_facts = [tuple(f) for f in profile.get("kb_facts", SEED_KB_FACTS)]
+    with immediate_tx(conn):
+        conn.executemany(
+            "INSERT INTO patients (id, name, phone, pin, dob) VALUES (?, ?, ?, ?, ?)",
+            patients,
+        )
+        conn.executemany(
+            """
+            INSERT INTO doctors (
+                id, name, specialty, default_service, fee_inr,
+                qualification, license_number, license_valid_until, role_type, bio_short, admin_password_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            doctors,
+        )
+        slots = _build_seed_slots()
+        conn.executemany(
+            """
+            INSERT INTO slots (id, doctor_id, service_type, start_iso, date_label, time_label, display_label, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            slots,
+        )
+        now = now_ist_iso()
+        prebooked_mehta = next(s[0] for s in slots if s[1] == "DOC-MEHTA" and s[7] == "BOOKED")
+        prebooked_sharma = next(s[0] for s in slots if s[1] == "DOC-SHARMA" and s[7] == "BOOKED")
+        conn.executemany(
+            """
+            INSERT INTO appointments (id, patient_id, doctor_id, slot_id, service_type, status, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'BOOKED', ?, ?, ?)
+            """,
+            [
+                ("APT-1001", "PAT-101", "DOC-MEHTA", prebooked_mehta, "Consultation", "Initial routine checkup", now, now),
+                ("APT-1002", "PAT-102", "DOC-SHARMA", prebooked_sharma, "Dental Cleaning", "Annual cleaning", now, now),
+            ],
+        )
+        for source_id, category, title, content in kb_facts:
+            conn.execute(
+                "INSERT INTO kb_facts (source_id, category, title, content, active, version) VALUES (?, ?, ?, ?, 1, 'v1')",
+                (source_id, category, title, content),
+            )
+            conn.execute(
+                "INSERT INTO kb_fts (source_id, title, content) VALUES (?, ?, ?)",
+                (source_id, title, content),
+            )
+        conn.execute(
+            "INSERT INTO config_versions (version_id, active, prompt_addendum, note, created_at) VALUES ('v1', 1, '', 'Initial clinic desk policy v1', ?)",
+            (now,),
+        )
+        conn.executemany(
+            """
+            INSERT INTO callback_tickets (
+                ticket_id, session_token, patient_id, patient_phone, patient_name,
+                doctor_id, reason, status, source, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "TCK-CB101",
+                    "seed-session-mehta",
+                    "PAT-101",
+                    "9820111222",
+                    "Aarav Kulkarni",
+                    "DOC-MEHTA",
+                    "Follow-up prescription query after morning consultation",
+                    "PENDING",
+                    "ESCALATION",
+                    now,
+                ),
+                (
+                    "TCK-CB102",
+                    "seed-session-nair",
+                    "PAT-103",
+                    "9820555666",
+                    "Vikram Joshi",
+                    "DOC-NAIR",
+                    "Requested priority specialist diagnostic panel slot",
+                    "PENDING",
+                    "WAITLIST",
+                    now,
+                ),
+            ],
+        )
+
+
+def reset_db_in_place(conn: sqlite3.Connection) -> None:
+    """Reset all clinic tables and re-seed demo data atomically on the open WAL connection."""
+    with immediate_tx(conn):
+        for table in (
+            "call_events",
+            "handoff_tickets",
+            "callback_tickets",
+            "idempotency_ops",
+            "appointments",
+            "slots",
+            "kb_facts",
+            "kb_fts",
+            "config_versions",
+            "improvement_proposals",
+            "call_sessions",
+            "patients",
+            "doctors",
+        ):
+            conn.execute(f"DELETE FROM {table};")
+    _seed_initial_data(conn)
+
+
 def init_db(db_path: str | None = None, reset: bool = False) -> sqlite3.Connection:
     """Initialize schema and seed synthetic clinic data if empty (or when reset=True)."""
     resolved = db_path or get_db_path()
@@ -402,59 +695,12 @@ def init_db(db_path: str | None = None, reset: bool = False) -> sqlite3.Connecti
 
     conn = get_connection(resolved)
     conn.executescript(SCHEMA_SQL)
+    _migrate_doctors_schema(conn)
+    _migrate_tickets_schema(conn)
 
     existing_patients = conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
     if existing_patients == 0:
-        profile = get_clinic_profile()
-        patients = [
-            (p[0], p[1], p[2], hash_pin(p[3]), p[4])
-            for p in profile.get("patients", SEED_PATIENTS)
-        ]
-        doctors = [tuple(d) for d in profile.get("doctors", SEED_DOCTORS)]
-        kb_facts = [tuple(f) for f in profile.get("kb_facts", SEED_KB_FACTS)]
-        with immediate_tx(conn):
-            conn.executemany(
-                "INSERT INTO patients (id, name, phone, pin, dob) VALUES (?, ?, ?, ?, ?)",
-                patients,
-            )
-            conn.executemany(
-                "INSERT INTO doctors (id, name, specialty, default_service, fee_inr) VALUES (?, ?, ?, ?, ?)",
-                doctors,
-            )
-            slots = _build_seed_slots()
-            conn.executemany(
-                """
-                INSERT INTO slots (id, doctor_id, service_type, start_iso, date_label, time_label, display_label, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                slots,
-            )
-            now = now_ist_iso()
-            prebooked_mehta = next(s[0] for s in slots if s[1] == "DOC-MEHTA" and s[7] == "BOOKED")
-            prebooked_sharma = next(s[0] for s in slots if s[1] == "DOC-SHARMA" and s[7] == "BOOKED")
-            conn.executemany(
-                """
-                INSERT INTO appointments (id, patient_id, doctor_id, slot_id, service_type, status, notes, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, 'BOOKED', ?, ?, ?)
-                """,
-                [
-                    ("APT-1001", "PAT-101", "DOC-MEHTA", prebooked_mehta, "Consultation", "Initial routine checkup", now, now),
-                    ("APT-1002", "PAT-102", "DOC-SHARMA", prebooked_sharma, "Dental Cleaning", "Annual cleaning", now, now),
-                ],
-            )
-            for source_id, category, title, content in kb_facts:
-                conn.execute(
-                    "INSERT INTO kb_facts (source_id, category, title, content, active, version) VALUES (?, ?, ?, ?, 1, 'v1')",
-                    (source_id, category, title, content),
-                )
-                conn.execute(
-                    "INSERT INTO kb_fts (source_id, title, content) VALUES (?, ?, ?)",
-                    (source_id, title, content),
-                )
-            conn.execute(
-                "INSERT INTO config_versions (version_id, active, prompt_addendum, note, created_at) VALUES ('v1', 1, '', 'Initial clinic desk policy v1', ?)",
-                (now,),
-            )
+        _seed_initial_data(conn)
     else:
         legacy_rows = conn.execute(
             "SELECT id, pin FROM patients WHERE pin NOT LIKE 'pbkdf2_sha256$%'"

@@ -12,7 +12,16 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from backend.db import db_lock, hash_pin, immediate_tx, log_call_event, now_ist_iso, seed_demo_session, verify_pin
+from backend.db import (
+    db_lock,
+    hash_pin,
+    immediate_tx,
+    log_call_event,
+    normalize_ticket_status,
+    now_ist_iso,
+    seed_demo_session,
+    verify_pin,
+)
 from backend.nlu import (
     KB_SYNONYMS,
     STOPWORDS,
@@ -65,6 +74,9 @@ class ClinicService:
     _MD_DOCTOR_IDS = ("DOC-MEHTA", "DOC-SHARMA")
     _MAX_PIN_ATTEMPTS = 5
     _PIN_LOCKOUT_SECONDS = 300.0
+    _MAX_DOCTOR_LOGIN_ATTEMPTS = 5
+    _DOCTOR_LOCKOUT_SECONDS = 60.0
+    _DOCTOR_TOKEN_TTL_SECONDS = 14400.0
 
     def __init__(self, conn: sqlite3.Connection, chaos: ChaosState | None = None) -> None:
         self.conn = conn
@@ -72,6 +84,18 @@ class ClinicService:
         self._session_secrets: dict[str, str] = {}
         self._pin_lock = threading.Lock()
         self._failed_pin_attempts: dict[str, list[float]] = {}
+        self._doctor_lock = threading.Lock()
+        self._doctor_sessions: dict[str, tuple[str, float]] = {}
+        self._doctor_login_failures: dict[str, list[float]] = {}
+
+    def reset_in_memory_state(self) -> None:
+        """Clear cached call secrets, PIN failures, doctor tokens, and login lockouts on demo reset."""
+        with self._pin_lock:
+            self._session_secrets.clear()
+            self._failed_pin_attempts.clear()
+        with self._doctor_lock:
+            self._doctor_sessions.clear()
+            self._doctor_login_failures.clear()
 
     def issue_call_secret(self, session_token: str) -> str:
         """Mint a per-session secret capability held only by the initiating caller browser."""
@@ -487,6 +511,323 @@ class ClinicService:
                 "message": "Caller identity must be verified first using registered phone number and 4-digit PIN.",
             }
         return pid, None
+
+    # ------------------------------------------------------------------
+    # Public Doctors Roster & Protected Doctor Admin Workspace
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _safe_doctor_row(row: sqlite3.Row, available_slot_count: int | None = None) -> dict[str, Any]:
+        item = {
+            "id": row["id"],
+            "name": row["name"],
+            "specialty": row["specialty"],
+            "default_service": row["default_service"],
+            "fee_inr": row["fee_inr"],
+            "qualification": row["qualification"],
+            "license_number": row["license_number"],
+            "license_valid_until": row["license_valid_until"],
+            "role_type": row["role_type"],
+            "bio_short": row["bio_short"],
+        }
+        if available_slot_count is not None:
+            item["available_slot_count"] = available_slot_count
+        return item
+
+    def list_public_doctors(self) -> list[dict[str, Any]]:
+        """Return non-sensitive clinic doctor roster and open slot counts (never includes password hashes)."""
+        with db_lock(self.conn):
+            rows = self.conn.execute(
+                """
+                SELECT d.id, d.name, d.specialty, d.default_service, d.fee_inr,
+                       d.qualification, d.license_number, d.license_valid_until, d.role_type, d.bio_short,
+                       SUM(CASE WHEN s.status = 'OPEN' THEN 1 ELSE 0 END) AS open_slots
+                FROM doctors d
+                LEFT JOIN slots s ON s.doctor_id = d.id
+                GROUP BY d.id
+                ORDER BY d.id ASC
+                """
+            ).fetchall()
+        return [self._safe_doctor_row(r, int(r["open_slots"] or 0)) for r in rows]
+
+    def _is_doctor_locked(self, doctor_id: str, client_ip: str = "") -> int:
+        now = time.monotonic()
+        cutoff = now - self._DOCTOR_LOCKOUT_SECONDS
+        keys = [f"doc:{doctor_id}"]
+        if client_ip:
+            keys.append(f"ip:{client_ip}")
+        with self._doctor_lock:
+            max_retry = 0
+            for k in keys:
+                hist = [t for t in self._doctor_login_failures.get(k, []) if t > cutoff]
+                if hist:
+                    self._doctor_login_failures[k] = hist
+                else:
+                    self._doctor_login_failures.pop(k, None)
+                if len(hist) >= self._MAX_DOCTOR_LOGIN_ATTEMPTS:
+                    retry = max(1, int(self._DOCTOR_LOCKOUT_SECONDS - (now - hist[0]) + 1))
+                    max_retry = max(max_retry, retry)
+            return max_retry
+
+    def _record_doctor_failure(self, doctor_id: str, client_ip: str = "") -> None:
+        now = time.monotonic()
+        cutoff = now - self._DOCTOR_LOCKOUT_SECONDS
+        keys = [f"doc:{doctor_id}"]
+        if client_ip:
+            keys.append(f"ip:{client_ip}")
+        with self._doctor_lock:
+            for k in keys:
+                hist = [t for t in self._doctor_login_failures.get(k, []) if t > cutoff]
+                hist.append(now)
+                self._doctor_login_failures[k] = hist
+
+    def _clear_doctor_failures(self, doctor_id: str, client_ip: str = "") -> None:
+        keys = [f"doc:{doctor_id}"]
+        if client_ip:
+            keys.append(f"ip:{client_ip}")
+        with self._doctor_lock:
+            for k in keys:
+                self._doctor_login_failures.pop(k, None)
+
+    def login_doctor(self, doctor_id: str, password: str, client_ip: str = "") -> dict[str, Any]:
+        """Authenticate doctor credentials via PBKDF2-SHA256 with brute-force lockout protection."""
+        clean_id = str(doctor_id or "").strip().upper()
+        clean_pw = str(password or "")
+        retry_wait = self._is_doctor_locked(clean_id, client_ip)
+        if retry_wait > 0:
+            return {
+                "ok": False,
+                "error": "DOCTOR_LOGIN_LOCKED",
+                "retry_after_seconds": retry_wait,
+                "message": f"Too many invalid login attempts. Please wait {retry_wait}s and try again.",
+            }
+
+        if not clean_id or not clean_pw:
+            return {
+                "ok": False,
+                "error": "INVALID_DOCTOR_CREDENTIALS",
+                "message": "Invalid doctor ID or password.",
+            }
+
+        with db_lock(self.conn):
+            row = self.conn.execute("SELECT * FROM doctors WHERE id = ?", (clean_id,)).fetchone()
+        stored_hash = row["admin_password_hash"] if row else ""
+        if not row or not stored_hash or not verify_pin(stored_hash, clean_pw):
+            self._record_doctor_failure(clean_id, client_ip)
+            post_wait = self._is_doctor_locked(clean_id, client_ip)
+            if post_wait > 0:
+                return {
+                    "ok": False,
+                    "error": "DOCTOR_LOGIN_LOCKED",
+                    "retry_after_seconds": post_wait,
+                    "message": f"Too many invalid login attempts. Locked for {post_wait}s.",
+                }
+            return {
+                "ok": False,
+                "error": "INVALID_DOCTOR_CREDENTIALS",
+                "message": "Invalid doctor ID or password.",
+            }
+
+        self._clear_doctor_failures(clean_id, client_ip)
+        token = f"doc_{secrets.token_urlsafe(32)}"
+        now_mono = time.monotonic()
+        expires_at = now_mono + self._DOCTOR_TOKEN_TTL_SECONDS
+        with self._doctor_lock:
+            if len(self._doctor_sessions) >= 64:
+                expired_keys = [tok for tok, (_did, exp_ts) in self._doctor_sessions.items() if now_mono >= exp_ts]
+                for tok in expired_keys:
+                    self._doctor_sessions.pop(tok, None)
+            self._doctor_sessions[token] = (clean_id, expires_at)
+        return {
+            "ok": True,
+            "token": token,
+            "expires_in_seconds": int(self._DOCTOR_TOKEN_TTL_SECONDS),
+            "doctor": self._safe_doctor_row(row),
+        }
+
+    def logout_doctor(self, token: str | None) -> None:
+        if token:
+            with self._doctor_lock:
+                self._doctor_sessions.pop(str(token).strip(), None)
+
+    def authenticate_doctor_token(self, token: str | None) -> str | None:
+        """Return doctor_id if X-Doctor-Token is valid and unexpired, else None."""
+        if not token:
+            return None
+        clean = str(token).strip()
+        now = time.monotonic()
+        with self._doctor_lock:
+            rec = self._doctor_sessions.get(clean)
+            if rec is None:
+                return None
+            doc_id, exp = rec
+            if now >= exp:
+                self._doctor_sessions.pop(clean, None)
+                return None
+            return doc_id
+
+    def get_doctor_dashboard(self, doctor_id: str, ticket_status: str = "ALL") -> dict[str, Any]:
+        """Return authenticated doctor's own profile, bookings, callback tickets, and schedule slots."""
+        status_filter = str(ticket_status or "ALL").strip().upper()
+        with db_lock(self.conn):
+            doc_row = self.conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            if not doc_row:
+                return {"ok": False, "error": "NOT_FOUND", "message": "Doctor profile not found."}
+            bookings = [
+                dict(r)
+                for r in self.conn.execute(
+                    """
+                    SELECT a.id, a.patient_id, p.name AS patient_name, p.phone AS patient_phone,
+                           a.service_type, a.slot_id, s.date_label, s.time_label, s.start_iso,
+                           a.status, a.notes, a.created_at, a.updated_at
+                    FROM appointments a
+                    JOIN patients p ON p.id = a.patient_id
+                    JOIN slots s ON s.id = a.slot_id
+                    WHERE a.doctor_id = ?
+                    ORDER BY s.start_iso DESC, a.updated_at DESC
+                    """,
+                    (doctor_id,),
+                ).fetchall()
+            ]
+            if status_filter in ("PENDING", "RESOLVED"):
+                all_doc_tickets = [
+                    {**dict(r), "status": normalize_ticket_status(r["status"])}
+                    for r in self.conn.execute(
+                        """
+                        SELECT ticket_id, session_token, patient_id, patient_phone, patient_name,
+                               doctor_id, reason, status, source, resolved_by, resolved_at, created_at
+                        FROM callback_tickets
+                        WHERE doctor_id = ?
+                        ORDER BY created_at DESC
+                        """,
+                        (doctor_id,),
+                    ).fetchall()
+                ]
+                tickets = [t for t in all_doc_tickets if t["status"] == status_filter]
+            else:
+                tickets = [
+                    {**dict(r), "status": normalize_ticket_status(r["status"])}
+                    for r in self.conn.execute(
+                        """
+                        SELECT ticket_id, session_token, patient_id, patient_phone, patient_name,
+                               doctor_id, reason, status, source, resolved_by, resolved_at, created_at
+                        FROM callback_tickets
+                        WHERE doctor_id = ?
+                        ORDER BY CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END, created_at DESC
+                        """,
+                        (doctor_id,),
+                    ).fetchall()
+                ]
+            slots = [
+                dict(r)
+                for r in self.conn.execute(
+                    """
+                    SELECT id AS slot_id, service_type, start_iso, date_label, time_label, status
+                    FROM slots
+                    WHERE doctor_id = ?
+                    ORDER BY start_iso ASC
+                    """,
+                    (doctor_id,),
+                ).fetchall()
+            ]
+        open_count = sum(1 for s in slots if s["status"] == "OPEN")
+        return {
+            "ok": True,
+            "doctor": self._safe_doctor_row(doc_row, open_count),
+            "bookings": bookings,
+            "callback_tickets": tickets,
+            "slots": slots,
+        }
+
+    def update_doctor_profile(
+        self,
+        doctor_id: str,
+        *,
+        qualification: str | None = None,
+        license_number: str | None = None,
+        license_valid_until: str | None = None,
+        bio_short: str | None = None,
+        fee_inr: int | None = None,
+        default_service: str | None = None,
+        slot_updates: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Update authenticated doctor's credentials and non-booked schedule availability in SQLite."""
+        with immediate_tx(self.conn):
+            doc_row = self.conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            if not doc_row:
+                return {"ok": False, "error": "NOT_FOUND", "message": "Doctor profile not found."}
+
+            new_qual = (qualification.strip()[:120] if qualification is not None else doc_row["qualification"])
+            new_lic = (license_number.strip()[:64] if license_number is not None else doc_row["license_number"])
+            new_exp = (license_valid_until.strip()[:16] if license_valid_until is not None else doc_row["license_valid_until"])
+            new_bio = (bio_short.strip()[:240] if bio_short is not None else doc_row["bio_short"])
+            new_fee = int(fee_inr) if fee_inr is not None else int(doc_row["fee_inr"])
+            new_svc = (default_service.strip()[:80] if default_service is not None else doc_row["default_service"])
+
+            if not new_qual or not new_lic or not re.match(r"^\d{4}-\d{2}-\d{2}$", new_exp):
+                return {
+                    "ok": False,
+                    "error": "INVALID_PROFILE_INPUT",
+                    "message": "Provide qualification, license number, and license expiry date (YYYY-MM-DD).",
+                }
+
+            self.conn.execute(
+                """
+                UPDATE doctors
+                SET qualification = ?, license_number = ?, license_valid_until = ?,
+                    bio_short = ?, fee_inr = ?, default_service = ?
+                WHERE id = ?
+                """,
+                (new_qual, new_lic, new_exp, new_bio, new_fee, new_svc, doctor_id),
+            )
+
+            for item in slot_updates or []:
+                sid = str(item.get("slot_id") or "").strip()
+                target_st = str(item.get("status") or "").strip().upper()
+                if not sid or target_st not in ("OPEN", "BLOCKED"):
+                    continue
+                self.conn.execute(
+                    "UPDATE slots SET status = ? WHERE id = ? AND doctor_id = ? AND status IN ('OPEN', 'BLOCKED')",
+                    (target_st, sid, doctor_id),
+                )
+
+            updated = self.conn.execute("SELECT * FROM doctors WHERE id = ?", (doctor_id,)).fetchone()
+            open_cnt = self.conn.execute(
+                "SELECT COUNT(*) FROM slots WHERE doctor_id = ? AND status = 'OPEN'", (doctor_id,)
+            ).fetchone()[0]
+        return {"ok": True, "doctor": self._safe_doctor_row(updated, int(open_cnt))}
+
+    def update_callback_ticket_status(self, doctor_id: str, ticket_id: str, status: str) -> dict[str, Any]:
+        """Mark a doctor-owned callback ticket PENDING or RESOLVED atomically."""
+        clean_tid = str(ticket_id or "").strip().upper()
+        clean_st = str(status or "").strip().upper()
+        if clean_st not in ("PENDING", "RESOLVED"):
+            return {"ok": False, "error": "INVALID_STATUS", "message": "Status must be PENDING or RESOLVED."}
+        with immediate_tx(self.conn):
+            row = self.conn.execute("SELECT * FROM callback_tickets WHERE ticket_id = ?", (clean_tid,)).fetchone()
+            if not row:
+                return {"ok": False, "error": "NOT_FOUND", "message": "Callback ticket not found."}
+            if row["doctor_id"] != doctor_id:
+                return {
+                    "ok": False,
+                    "error": "FORBIDDEN_OTHER_DOCTOR",
+                    "message": "Access denied: ticket is assigned to a different doctor.",
+                }
+            resolved_at = now_ist_iso() if clean_st == "RESOLVED" else None
+            resolved_by = doctor_id if clean_st == "RESOLVED" else None
+            self.conn.execute(
+                """
+                UPDATE callback_tickets
+                SET status = ?, resolved_by = ?, resolved_at = ?
+                WHERE ticket_id = ?
+                """,
+                (clean_st, resolved_by, resolved_at, clean_tid),
+            )
+            self.conn.execute(
+                "UPDATE handoff_tickets SET status = ? WHERE id = ?",
+                (clean_st, clean_tid),
+            )
+            updated = self.conn.execute("SELECT * FROM callback_tickets WHERE ticket_id = ?", (clean_tid,)).fetchone()
+        return {"ok": True, "ticket": dict(updated)}
 
     # ------------------------------------------------------------------
     # Grounded Knowledge Base (SQLite FTS5 + Multilingual + Abstention)
@@ -1326,8 +1667,9 @@ class ClinicService:
         preferred_doctor: str = "",
         caller_phone: str = "",
         preferred_date: str = "",
+        source: str | None = None,
     ) -> dict[str, Any]:
-        """Escalate call or log a priority specialist waitlist/callback ticket cleanly in SQLite."""
+        """Escalate call or log a priority waitlist / fallback callback ticket cleanly in SQLite."""
         sess = self._get_session(session_token)
         patient_id = sess["verified_patient_id"]
         patient_verified = bool(patient_id)
@@ -1335,29 +1677,46 @@ class ClinicService:
         now = now_ist_iso()
 
         patient_name = None
+        patient_db_phone = ""
         if patient_id:
-            row = self.conn.execute("SELECT name FROM patients WHERE id = ?", (patient_id,)).fetchone()
-            patient_name = row["name"] if row else None
+            with db_lock(self.conn):
+                row = self.conn.execute("SELECT name, phone FROM patients WHERE id = ?", (patient_id,)).fetchone()
+            if row:
+                patient_name = row["name"]
+                patient_db_phone = row["phone"] or ""
 
-        norm_phone = self._normalize_phone(caller_phone) if caller_phone else ""
-        is_waitlist = intent.strip().lower() in ("specialist_waitlist", "priority_callback", "waitlist")
+        norm_phone = self._normalize_phone(caller_phone) if caller_phone else patient_db_phone
+        intent_clean = intent.strip().lower()
+        is_waitlist = intent_clean in ("specialist_waitlist", "priority_callback", "waitlist")
+        is_llm_fallback = intent_clean in ("llm_fallback_callback", "llm_fallback", "safe_mode_fallback")
+        resolved_source = (
+            source.strip().upper()
+            if source and source.strip().upper() in ("WAITLIST", "LLM_FALLBACK", "ESCALATION")
+            else ("WAITLIST" if is_waitlist else ("LLM_FALLBACK" if is_llm_fallback else "ESCALATION"))
+        )
+        resolved_doc_id = (parse_doctor_id(preferred_doctor) if preferred_doctor else None) or (
+            "DOC-NAIR" if is_waitlist else "DOC-MEHTA"
+        )
 
-        recent_events = self.conn.execute(
-            """
-            SELECT event_type, payload_json
-            FROM call_events
-            WHERE session_token = ? AND event_type IN ('db_verified', 'slot_conflict', 'timeout_unknown', 'security_denied', 'kb_lookup')
-            ORDER BY id DESC
-            LIMIT 5
-            """,
-            (session_token,),
-        ).fetchall()
+        with db_lock(self.conn):
+            recent_events = self.conn.execute(
+                """
+                SELECT event_type, payload_json
+                FROM call_events
+                WHERE session_token = ? AND event_type IN ('db_verified', 'slot_conflict', 'timeout_unknown', 'security_denied', 'kb_lookup')
+                ORDER BY id DESC
+                LIMIT 5
+                """,
+                (session_token,),
+            ).fetchall()
 
         summary_payload: dict[str, Any] = {
             "patient_verified": patient_verified,
             "patient_name": patient_name or "Unverified caller",
             "intent": intent,
             "reason": reason,
+            "source": resolved_source,
+            "doctor_id": resolved_doc_id,
             "summary_points": summary_points[:4],
             "recent_tool_outcomes": [
                 {"event": r["event_type"], "data": json.loads(r["payload_json"])}
@@ -1372,7 +1731,7 @@ class ClinicService:
             summary_payload["preferred_date"] = preferred_date[:64]
 
         is_offline = self.chaos.operator_offline
-        status = "CALLBACK_TICKET" if (is_offline or is_waitlist) else "PENDING"
+        status = "CALLBACK_TICKET" if (is_offline or is_waitlist or is_llm_fallback) else "PENDING"
         session_status = "CALLBACK_PENDING" if status == "CALLBACK_TICKET" else "HANDED_OFF"
 
         with immediate_tx(self.conn):
@@ -1391,6 +1750,25 @@ class ClinicService:
                     reason,
                     json.dumps(summary_payload),
                     status,
+                    now,
+                ),
+            )
+            self.conn.execute(
+                """
+                INSERT INTO callback_tickets (
+                    ticket_id, session_token, patient_id, patient_phone, patient_name,
+                    doctor_id, reason, status, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+                """,
+                (
+                    ticket_id,
+                    session_token,
+                    patient_id,
+                    norm_phone or "Not provided",
+                    patient_name or "Unverified caller",
+                    resolved_doc_id,
+                    reason[:240],
+                    resolved_source,
                     now,
                 ),
             )

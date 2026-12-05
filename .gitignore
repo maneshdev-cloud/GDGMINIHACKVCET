@@ -27,3 +27,7 @@ logs/
 *.log
 # Playwright CLI output (may contain credentials)
 .playwright-cli/
+
+# Local AI agent skills & tooling locks
+.agents/
+skills-lock.json

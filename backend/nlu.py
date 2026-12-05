@@ -345,11 +345,46 @@ def normalize_multilingual_text(text: str) -> str:
     return out
 
 
-def detect_language(text: str) -> str:
-    """Classify caller text roughly into 'hi' (Devanagari), 'hinglish', or 'en'."""
-    if any("\u0900" <= ch <= "\u097f" for ch in text):
+_MARATHI_DEVANAGARI_MARKERS = (
+    "मला", "आहे", "आहेत", "होते", "हवी", "हवे", "उद्या", "परवा", "सकाळी", "संध्याकाळी",
+    "दुपारी", "कधी", "झाले", "झालं", "झाला", "सांगा", "करून", "द्या", "कोणते", "तुमचा",
+    "तुमची", "माझी", "माझा", "नमस्कार", "कृपया", "भेटायचे", "काय", "बरं", "हो",
+)
+
+_MARATHI_LATIN_MARKERS = (
+    " mala ", " udya ", " sakali ", " sandhyakali ", " dupari ", " zhale ", " jhale ",
+    " krupaya ", " nakkich ", " nakki ", " havi ", " have ", " sanga ", " bhetayche ",
+)
+
+
+def _normalize_stt_lang(stt_lang: str | None) -> str | None:
+    if not stt_lang:
+        return None
+    low = str(stt_lang).strip().lower()
+    if low.startswith("mr"):
+        return "mr"
+    if low.startswith("hi"):
         return "hi"
-    lower = f" {text.lower()} "
+    if low.startswith("hinglish"):
+        return "hinglish"
+    if low.startswith("en"):
+        return "en"
+    return None
+
+
+def detect_language(text: str, stt_lang: str | None = None) -> str:
+    """Classify caller text into 'mr' (Marathi), 'hi' (Hindi), 'hinglish', or 'en'."""
+    padded = f" {text or ''} "
+    if any("\u0900" <= ch <= "\u097f" for ch in padded):
+        if any(tok in padded for tok in _MARATHI_DEVANAGARI_MARKERS):
+            return "mr"
+        hint = _normalize_stt_lang(stt_lang)
+        if hint == "mr":
+            return "mr"
+        return "hi"
+    lower = f" {(text or '').lower()} "
+    if any(m in lower for m in _MARATHI_LATIN_MARKERS):
+        return "mr"
     hinglish_markers = (
         " kal ", " parso ", " aaj ", " subah ", " shaam ", " dopahar ", " baje ",
         " hai ", " kya ", " chahiye ", " karna ", " kar ", " radd ", " badalna ",
@@ -358,6 +393,9 @@ def detect_language(text: str) -> str:
     )
     if any(m in lower for m in hinglish_markers):
         return "hinglish"
+    hint = _normalize_stt_lang(stt_lang)
+    if hint in ("mr", "hi", "hinglish"):
+        return hint
     return "en"
 
 

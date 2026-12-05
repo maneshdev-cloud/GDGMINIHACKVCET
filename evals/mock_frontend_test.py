@@ -123,6 +123,55 @@ def _emit_event(
         raise RuntimeError(f"Telemetry POST failed ({resp.status_code}): {resp.text[:200]}")
 
 
+def _emit_streaming_transcript(
+    client: httpx.Client,
+    base_url: str,
+    session_token: str,
+    op_headers: dict[str, str],
+    *,
+    role: str,
+    segment_id: str,
+    language: str,
+    chunks: list[str],
+    turn_id: int,
+    pause_sec: float,
+    logger: DualLogger,
+) -> None:
+    """Simulate real-time interim (`final: False`) -> locked (`final: True`) transcript stream."""
+    _emit_event(
+        client,
+        base_url,
+        session_token,
+        op_headers,
+        "language_detected",
+        {"language": language, "source": "simulation"},
+        turn_id,
+        logger,
+    )
+    chunk_delay = min(0.18, pause_sec * 0.12) if pause_sec > 0 else 0.0
+    total = len(chunks)
+    for idx, text in enumerate(chunks):
+        is_final = idx == total - 1
+        _emit_event(
+            client,
+            base_url,
+            session_token,
+            op_headers,
+            "transcript",
+            {
+                "role": role,
+                "text": text,
+                "segment_id": segment_id,
+                "final": is_final,
+                "language": language,
+            },
+            turn_id,
+            logger,
+        )
+        if not is_final and chunk_delay > 0:
+            time.sleep(chunk_delay)
+
+
 def _set_chaos(
     client: httpx.Client,
     base_url: str,
@@ -256,24 +305,28 @@ async def run_simulation(args: argparse.Namespace) -> None:
                         await mcp_session.initialize()
 
                         # ----------------------------------------------------------
-                        # Step 1: Listening -> Thinking -> search_business_facts + transcript
+                        # Step 1: Listening -> Thinking -> search_business_facts + transcript (English)
                         # ----------------------------------------------------------
-                        logger.log("--- Step 1: Listening -> Thinking -> search_business_facts (Clinic Hours & Fees) ---")
+                        logger.log("--- Step 1: Listening -> Thinking -> search_business_facts (Intro, Doctor & Fee · hinglish) ---")
                         _emit_event(client, base_url, session_token, op_headers, "state_change", {"state": "LISTENING"}, 1, logger)
                         _pause_beat(pause_sec, "ThinkingPill = Listening", logger)
 
-                        _emit_event(
+                        _emit_streaming_transcript(
                             client,
                             base_url,
                             session_token,
                             op_headers,
-                            "transcript",
-                            {
-                                "role": "user",
-                                "text": "Hi VeriDesk, what are Apex Care Clinic's opening hours and consultation fee for Dr. Mehta?",
-                            },
-                            1,
-                            logger,
+                            role="user",
+                            segment_id=f"seg-{run_id}-t1-u1",
+                            language="hinglish",
+                            chunks=[
+                                "Hello, kis se baat ho rahi hai?",
+                                "Hello, kis se baat ho rahi hai? Aur mujhe general checkup ke liye",
+                                "Hello, kis se baat ho rahi hai? Aur mujhe general checkup ke liye kaunse doctor aur kitni fee hogi?",
+                            ],
+                            turn_id=1,
+                            pause_sec=pause_sec,
+                            logger=logger,
                         )
                         kb_res = await _call_mcp_tool(
                             mcp_session,
@@ -307,41 +360,48 @@ async def run_simulation(args: argparse.Namespace) -> None:
                         _pause_beat(pause_sec, "ThinkingPill & Status = Checking clinic info", logger)
 
                         _emit_event(client, base_url, session_token, op_headers, "state_change", {"state": "SPEAKING"}, 1, logger)
-                        _emit_event(
+                        _emit_streaming_transcript(
                             client,
                             base_url,
                             session_token,
                             op_headers,
-                            "transcript",
-                            {
-                                "role": "assistant",
-                                "text": (
-                                    "Apex Care Clinic Vasai is open Monday to Saturday, 9:00 AM to 8:00 PM IST. "
-                                    "A General Physician consultation with Dr. Ananya Mehta is Rs. 500."
+                            role="assistant",
+                            segment_id=f"seg-{run_id}-t1-a1",
+                            language="hinglish",
+                            chunks=[
+                                "Main Apex Care Clinic se VeriDesk bol rahi hoon!",
+                                (
+                                    "Main Apex Care Clinic se VeriDesk bol rahi hoon! General checkup ke liye "
+                                    "Dr. Ananya Mehta (MD) available hain, aur unki consultation fee Rs. 500 hai."
                                 ),
-                            },
-                            1,
-                            logger,
+                            ],
+                            turn_id=1,
+                            pause_sec=pause_sec,
+                            logger=logger,
                         )
-                        _pause_beat(pause_sec, "Step 1 grounded clinic response delivered", logger)
+                        _pause_beat(pause_sec, "Step 1 grounded clinic intro & fee delivered (hinglish)", logger)
 
                         # ----------------------------------------------------------
-                        # Step 2: Verify PAT-101 (PIN 1234) -> list_available_slots -> book_appointment -> DB_VERIFIED
+                        # Step 2: Mid-Call Switch -> Hinglish / Hindi -> Verify PAT-101 -> DB_VERIFIED
                         # ----------------------------------------------------------
-                        logger.log("--- Step 2: Verify PAT-101 (PIN 1234) -> list_available_slots -> book_appointment -> DB_VERIFIED ---")
+                        logger.log("--- Step 2: Verify PAT-101 (Hinglish/Hindi switch) -> book_appointment -> DB_VERIFIED ---")
                         _emit_event(client, base_url, session_token, op_headers, "state_change", {"state": "LISTENING"}, 2, logger)
-                        _emit_event(
+                        _emit_streaming_transcript(
                             client,
                             base_url,
                             session_token,
                             op_headers,
-                            "transcript",
-                            {
-                                "role": "user",
-                                "text": "Please verify me — Aarav Kulkarni, phone 9820111222, PIN 1234 — and book the next open Dr. Mehta slot.",
-                            },
-                            2,
-                            logger,
+                            role="user",
+                            segment_id=f"seg-{run_id}-t2-u1",
+                            language="hinglish",
+                            chunks=[
+                                "Aarav Kulkarni,",
+                                "Aarav Kulkarni, phone 9820111222, PIN 1234 —",
+                                "Aarav Kulkarni, phone 9820111222, PIN 1234 — mujhe Dr. Mehta ka next slot book karna hai.",
+                            ],
+                            turn_id=2,
+                            pause_sec=pause_sec,
+                            logger=logger,
                         )
 
                         verify_res = await _call_mcp_tool(
@@ -366,13 +426,14 @@ async def run_simulation(args: argparse.Namespace) -> None:
                         slots_res = await _call_mcp_tool(
                             mcp_session,
                             "list_available_slots",
-                            {"service_or_doctor": "Dr. Mehta", "date_hint": ""},
+                            {"service_or_doctor": "Dr. Mehta", "date_hint": "kal"},
                             logger,
                         )
                         open_slots = slots_res.get("slots", [])
                         if not open_slots:
-                            raise RuntimeError("No open Dr. Mehta slots available to book.")
-                        primary_slot = open_slots[0]
+                            raise RuntimeError("No open Dr. Mehta kal slots available to propose.")
+                        kal_slot = open_slots[0]
+                        primary_slot = kal_slot
 
                         _emit_event(
                             client,
@@ -423,15 +484,91 @@ async def run_simulation(args: argparse.Namespace) -> None:
                             2,
                             logger,
                         )
-                        _pause_beat(pause_sec, "Awaiting caller confirmation", logger)
+                        _pause_beat(pause_sec, "Awaiting caller confirmation before mind-change", logger)
 
+                        _emit_streaming_transcript(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            role="user",
+                            segment_id=f"seg-{run_id}-t2-u-ruk",
+                            language="hinglish",
+                            chunks=[
+                                "Haan book kar do...",
+                                "Haan book kar do... arre nahi ruk ruk, aaj aur kal busy hoon, parso ka book kar do.",
+                            ],
+                            turn_id=2,
+                            pause_sec=pause_sec,
+                            logger=logger,
+                        )
+                        _emit_event(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            "state_change",
+                            {"state": "THINKING", "tool": "list_available_slots"},
+                            2,
+                            logger,
+                        )
+                        parso_res = await _call_mcp_tool(
+                            mcp_session,
+                            "list_available_slots",
+                            {"service_or_doctor": "Dr. Mehta", "date_hint": "parso"},
+                            logger,
+                        )
+                        parso_slots = parso_res.get("slots", [])
+                        if not parso_slots:
+                            raise RuntimeError("No open Dr. Mehta parso slots available after mind-change.")
+                        if parso_slots[0]["slot_id"] == kal_slot["slot_id"]:
+                            raise RuntimeError("parso resolution returned the same slot as kal.")
+                        primary_slot = parso_slots[0]
+                        _emit_event(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            "tool_result",
+                            {"tool": "list_available_slots", **parso_res},
+                            2,
+                            logger,
+                        )
+                        _emit_event(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            "state_change",
+                            {"state": "PROPOSED", "slot_id": primary_slot["slot_id"]},
+                            2,
+                            logger,
+                        )
                         _emit_event(
                             client,
                             base_url,
                             session_token,
                             op_headers,
                             "transcript",
-                            {"role": "user", "text": "Yes, please confirm that appointment."},
+                            {
+                                "role": "assistant",
+                                "language": "hinglish",
+                                "text": (
+                                    f"Bilkul, kal ka slot skip kar diya. Parso {primary_slot['date_label']} ko "
+                                    f"{primary_slot['time_label']} par {primary_slot['doctor_name']} available hain "
+                                    f"(Rs. {primary_slot['fee_inr']}). Confirm kar doon?"
+                                ),
+                            },
+                            2,
+                            logger,
+                        )
+                        _emit_event(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            "transcript",
+                            {"role": "user", "language": "hinglish", "text": "Haan, parso wala slot confirm kar do."},
                             2,
                             logger,
                         )
@@ -481,45 +618,52 @@ async def run_simulation(args: argparse.Namespace) -> None:
                             2,
                             logger,
                         )
-                        _emit_event(
+                        _emit_streaming_transcript(
                             client,
                             base_url,
                             session_token,
                             op_headers,
-                            "transcript",
-                            {
-                                "role": "assistant",
-                                "text": (
-                                    f"Done — your appointment is booked and database-verified (Ref: {booking_id_1}) "
-                                    f"for {primary_slot['date_label']} at {primary_slot['time_label']}."
+                            role="assistant",
+                            segment_id=f"seg-{run_id}-t2-a1",
+                            language="hi",
+                            chunks=[
+                                f"बिल्कुल Aarav जी — आपकी अपॉइंटमेंट बुक और डेटाबेस-वेरिफाइड हो गई है (Ref: {booking_id_1}),",
+                                (
+                                    f"बिल्कुल Aarav जी — आपकी अपॉइंटमेंट बुक और डेटाबेस-वेरिफाइड हो गई है (Ref: {booking_id_1}), "
+                                    f"{primary_slot['date_label']} को {primary_slot['time_label']} पर।"
                                 ),
-                            },
-                            2,
-                            logger,
+                            ],
+                            turn_id=2,
+                            pause_sec=pause_sec,
+                            logger=logger,
                         )
                         _pause_beat(
                             pause_sec,
-                            f"Booking verified emerald state + Your Appointments updated ({booking_id_1})",
+                            f"Booking verified emerald state + Hindi transcript verified ({booking_id_1})",
                             logger,
                         )
 
                         # ----------------------------------------------------------
-                        # Step 3: Simulated SLOT_TAKEN recovery + TIMEOUT_UNKNOWN -> get_operation_status
+                        # Step 3: Mid-Call Switch -> Marathi -> SLOT_TAKEN recovery + TIMEOUT_UNKNOWN -> get_operation_status
                         # ----------------------------------------------------------
-                        logger.log("--- Step 3: SLOT_TAKEN Race Recovery + TIMEOUT_UNKNOWN Reconciliation ---")
+                        logger.log("--- Step 3: Marathi switch + SLOT_TAKEN Race Recovery + TIMEOUT_UNKNOWN Reconciliation ---")
                         _emit_event(client, base_url, session_token, op_headers, "state_change", {"state": "LISTENING"}, 3, logger)
-                        _emit_event(
+                        _emit_streaming_transcript(
                             client,
                             base_url,
                             session_token,
                             op_headers,
-                            "transcript",
-                            {
-                                "role": "user",
-                                "text": "Can you also book another follow-up slot? Try that same slot or pick the next open one.",
-                            },
-                            3,
-                            logger,
+                            role="user",
+                            segment_id=f"seg-{run_id}-t3-u1",
+                            language="mr",
+                            chunks=[
+                                "कृपया माझ्यासाठी",
+                                "कृपया माझ्यासाठी Dr. Mehta सोबत अजून",
+                                "कृपया माझ्यासाठी Dr. Mehta सोबत अजून एक फॉलो-अप स्लॉट बुक करा.",
+                            ],
+                            turn_id=3,
+                            pause_sec=pause_sec,
+                            logger=logger,
                         )
 
                         race_res = await _call_mcp_tool(
@@ -562,12 +706,25 @@ async def run_simulation(args: argparse.Namespace) -> None:
                             base_url,
                             session_token,
                             op_headers,
+                            "language_detected",
+                            {"language": "mr", "source": "simulation"},
+                            3,
+                            logger,
+                        )
+                        _emit_event(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
                             "transcript",
                             {
                                 "role": "assistant",
+                                "segment_id": f"seg-{run_id}-t3-a1",
+                                "final": True,
+                                "language": "mr",
                                 "text": (
-                                    f"That slot is already taken. I found an open alternative: {alt_slot['doctor_name']} "
-                                    f"on {alt_slot['date_label']} at {alt_slot['time_label']}. Securing it now."
+                                    f"तो स्लॉट आधीच बुक झाला आहे. मी दुसरा उपलब्ध पर्याय शोधला आहे: {alt_slot['doctor_name']}, "
+                                    f"{alt_slot['date_label']} रोजी {alt_slot['time_label']} वाजता. आता सुरक्षित करत आहे."
                                 ),
                             },
                             3,
@@ -646,27 +803,123 @@ async def run_simulation(args: argparse.Namespace) -> None:
                             3,
                             logger,
                         )
-                        _emit_event(
+                        _emit_streaming_transcript(
                             client,
                             base_url,
                             session_token,
                             op_headers,
-                            "transcript",
-                            {
-                                "role": "assistant",
-                                "text": (
-                                    f"Reconciliation complete — confirmed with the clinic database that your alternative booking "
-                                    f"{booking_id_2} ({alt_slot['date_label']} at {alt_slot['time_label']}) was saved without duplicates."
+                            role="assistant",
+                            segment_id=f"seg-{run_id}-t3-a2",
+                            language="mr",
+                            chunks=[
+                                "डेटाबेस पडताळणी पूर्ण झाली आहे —",
+                                (
+                                    f"डेटाबेस पडताळणी पूर्ण झाली आहे — तुमची पर्यायी अपॉइंटमेंट {booking_id_2} "
+                                    f"({alt_slot['date_label']} रोजी {alt_slot['time_label']}) कोणतीही डुप्लिकेट न होता जतन केली गेली आहे."
                                 ),
-                            },
-                            3,
-                            logger,
+                            ],
+                            turn_id=3,
+                            pause_sec=pause_sec,
+                            logger=logger,
                         )
                         _pause_beat(
                             pause_sec,
                             f"Reconciliation verified emerald state ({booking_id_2})",
                             logger,
                         )
+
+                        # ----------------------------------------------------------
+                        # Step 4: Cancel booking_id_2 -> DB_VERIFIED + CANCELLED in UI & SQLite
+                        # ----------------------------------------------------------
+                        logger.log(f"--- Step 4: Cancel Appointment ({booking_id_2}) -> LIVE CANCELLED Sync ---")
+                        _emit_event(client, base_url, session_token, op_headers, "state_change", {"state": "LISTENING"}, 4, logger)
+                        _emit_streaming_transcript(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            role="user",
+                            segment_id=f"seg-{run_id}-t4-u1",
+                            language="en",
+                            chunks=[
+                                "Please cancel my follow-up appointment",
+                                f"Please cancel my follow-up appointment {booking_id_2}.",
+                            ],
+                            turn_id=4,
+                            pause_sec=pause_sec,
+                            logger=logger,
+                        )
+                        _emit_event(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            "state_change",
+                            {"state": "THINKING", "tool": "cancel_appointment"},
+                            4,
+                            logger,
+                        )
+                        cancel_res = await _call_mcp_tool(
+                            mcp_session,
+                            "cancel_appointment",
+                            {
+                                "appointment_id": booking_id_2,
+                                "confirmed": True,
+                                "idempotency_key": f"mock-cancel-{run_id}",
+                            },
+                            logger,
+                        )
+                        if not (cancel_res.get("ok") and cancel_res.get("db_verified") and cancel_res.get("status") == "CANCELLED"):
+                            raise RuntimeError(f"Expected confirmed cancellation for {booking_id_2}, got {cancel_res}")
+                        _emit_event(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            "tool_result",
+                            {"tool": "cancel_appointment", **cancel_res},
+                            4,
+                            logger,
+                        )
+                        _emit_event(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            "state_change",
+                            {
+                                "state": "DB_VERIFIED",
+                                "tool": "cancel_appointment",
+                                "operation": "cancel",
+                                "booking_id": booking_id_2,
+                            },
+                            4,
+                            logger,
+                        )
+                        _emit_event(client, base_url, session_token, op_headers, "state_change", {"state": "SPEAKING"}, 4, logger)
+                        _emit_streaming_transcript(
+                            client,
+                            base_url,
+                            session_token,
+                            op_headers,
+                            role="assistant",
+                            segment_id=f"seg-{run_id}-t4-a1",
+                            language="en",
+                            chunks=[
+                                f"Your appointment {booking_id_2} has been cancelled and the slot is released."
+                            ],
+                            turn_id=4,
+                            pause_sec=pause_sec,
+                            logger=logger,
+                        )
+                        overview_resp = client.get(f"{base_url}/api/overview", timeout=10.0)
+                        if overview_resp.status_code != 200:
+                            raise RuntimeError(f"/api/overview returned {overview_resp.status_code}")
+                        overview_appts = overview_resp.json().get("appointments", [])
+                        cancelled_item = next((a for a in overview_appts if a.get("id") == booking_id_2), None)
+                        if not cancelled_item or cancelled_item.get("status") != "CANCELLED":
+                            raise RuntimeError(f"/api/overview missing CANCELLED status for {booking_id_2}: {cancelled_item}")
+                        _pause_beat(pause_sec, f"Step 4 cancellation synced ({booking_id_2} = CANCELLED)", logger)
 
             # Record zero-token usage telemetry for the simulated session
             usage_resp = client.post(
@@ -718,6 +971,14 @@ async def run_simulation(args: argparse.Namespace) -> None:
                     "SELECT COUNT(*) AS cnt FROM appointments WHERE slot_id = ? AND status = 'BOOKED'",
                     (alt_slot["slot_id"],),
                 ).fetchone()["cnt"]
+                kal_slot_status = ro_conn.execute(
+                    "SELECT status FROM slots WHERE id = ?",
+                    (kal_slot["slot_id"],),
+                ).fetchone()["status"]
+                cancelled_check_2 = ro_conn.execute(
+                    "SELECT status FROM appointments WHERE id = ?",
+                    (booking_id_2,),
+                ).fetchone()["status"]
                 event_rows = ro_conn.execute(
                     "SELECT event_type, COUNT(*) AS cnt FROM call_events WHERE session_token = ? GROUP BY event_type ORDER BY event_type",
                     (session_token,),
@@ -725,9 +986,16 @@ async def run_simulation(args: argparse.Namespace) -> None:
             finally:
                 ro_conn.close()
 
-            if len(rows) != 2 or dup_check_1 != 1 or dup_check_2 != 1:
+            if (
+                len(rows) != 2
+                or dup_check_1 != 1
+                or dup_check_2 != 0
+                or kal_slot_status != "OPEN"
+                or cancelled_check_2 != "CANCELLED"
+            ):
                 raise RuntimeError(
-                    f"SQLite receipt verification failed: rows={len(rows)}, dup1={dup_check_1}, dup2={dup_check_2}"
+                    f"SQLite receipt verification failed: rows={len(rows)}, dup1={dup_check_1}, "
+                    f"dup2={dup_check_2}, kal={kal_slot_status}, cancel2={cancelled_check_2}"
                 )
 
             for r in rows:

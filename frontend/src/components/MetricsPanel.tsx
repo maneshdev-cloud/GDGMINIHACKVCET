@@ -90,7 +90,11 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
             {costPerResolved !== null && costPerResolved !== undefined ? `$${costPerResolved.toFixed(5)}` : "—"}
           </span>
           <span className="kpi-foot tabular">
-            {metrics?.resolved_calls ?? 0} / {metrics?.total_calls ?? 0} resolved · ${(metrics?.total_cost_usd ?? 0).toFixed(4)} total
+            {metrics?.resolved_calls ?? 0}/{metrics?.total_calls ?? 0} resolved
+            {metrics?.task_completion_rate_pct !== null && metrics?.task_completion_rate_pct !== undefined
+              ? ` (${metrics.task_completion_rate_pct}%)`
+              : ""}{" "}
+            · ${(metrics?.total_cost_usd ?? 0).toFixed(4)}
           </span>
         </div>
 
@@ -285,7 +289,7 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
               lineHeight: 1.45,
             }}
           >
-            Proof-Before-Promise gate confirms every SQLite commit before billing or speaking appointment confirmations.
+            {metrics?.cost_model ?? "STT + LLM (cached prefix) + TTS + LiveKit WebRTC"} · Proof-Before-Promise confirms SQLite commits before billing or speaking confirmations.
           </div>
         </div>
       </div>

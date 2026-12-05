@@ -490,7 +490,7 @@ def test_optional_sarvam_graceful_fallback(monkeypatch: pytest.MonkeyPatch):
         assert eff_llm == "google"
         assert get_provider_status()["sarvam_configured"] is False
         assert type(build_stt()).__name__ == "STT"
-        assert type(build_tts()).__name__ == "TTS"
+        assert type(build_tts()).__name__ in ("TTS", "TTSv2")
         assert type(build_llm()).__name__ == "LLM"
         monkeypatch.setenv("PREEMPTIVE_GENERATION", "true")
         vad_inst, th = build_vad_and_turn_handling()
@@ -943,6 +943,656 @@ def test_p1_concurrent_sqlite_writes_and_event_logging(clinic_env):
     cnt = conn.execute("SELECT COUNT(*) FROM call_events WHERE session_token = 'sess-aarav' AND event_type = 'concurrent_ping'").fetchone()[0]
     assert cnt == 8
 
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_stt_tts_llm_fallback_and_safe_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify 60s circuit breaker across STT/TTS/LLM, Groq failover, and 0-token Safe-Mode callback ticket."""
+    from livekit.agents import Agent
+    from livekit.agents.llm import ChatChunk, ChoiceDelta
+    from agent.fallbacks import (
+        SAFE_MODE_CALLBACK_SPEECH,
+        ProviderCircuitBreaker,
+        resolve_llm_chain,
+        resolve_stt_chain,
+        resolve_tts_chain,
+    )
+    from agent.providers import get_locked_sarvam_speaker, resolve_effective_providers
+
+    # Verify Sarvam unified voice speaker lock & fallback when SARVAM_API_KEY is present vs absent
+    monkeypatch.setenv("SPEECH_PROVIDER", "sarvam")
+    monkeypatch.setenv("SARVAM_API_KEY", "sarvam-test-key")
+    monkeypatch.setenv("SARVAM_TTS_SPEAKER", "simran_enhi_customer")
+    assert get_locked_sarvam_speaker() == "simran_enhi_customer"
+    assert resolve_effective_providers()[0] == "sarvam"
+
+    # Simulated clock tests 60s circuit breaker open/half-open/close
+    fake_now = [1000.0]
+    breaker = ProviderCircuitBreaker(cooldown_seconds=60.0, clock=lambda: fake_now[0])
+    assert resolve_stt_chain(breaker, sarvam_ready=True, deepgram_ready=True) == ["sarvam_stt", "deepgram_stt"]
+    assert resolve_tts_chain(breaker, sarvam_ready=True, deepgram_ready=True) == ["sarvam_tts", "deepgram_tts"]
+
+    breaker.record_failure("sarvam_stt", status_code=429, error="HTTP 429 rate limit")
+    breaker.record_failure("sarvam_tts", status_code=503, error="HTTP 503 unavailable")
+    assert breaker.is_open("sarvam_stt") is True
+    assert breaker.is_open("sarvam_tts") is True
+    assert resolve_stt_chain(breaker, sarvam_ready=True, deepgram_ready=True) == ["deepgram_stt"]
+    assert resolve_tts_chain(breaker, sarvam_ready=True, deepgram_ready=True) == ["deepgram_tts"]
+
+    # After 60s cooldown, primary Sarvam closes cleanly
+    fake_now[0] += 61.0
+    assert breaker.is_open("sarvam_stt") is False
+    assert resolve_stt_chain(breaker, sarvam_ready=True, deepgram_ready=True) == ["sarvam_stt", "deepgram_stt"]
+
+    # 3-Tier LLM Fallback: Gemini (429) -> Groq mock stream -> success, then both fail -> Tier 3 Safe-Mode DB ticket
+    conn = init_db(db_path=str(tmp_path / "fallback_test.db"), reset=True)
+    svc = ClinicService(conn, ChaosState())
+    svc.register_session("sess-cb-1", "room-cb")
+
+    telemetry_events: list[tuple[str, dict]] = []
+
+    class _MockGroqLLM:
+        def __init__(self, should_fail: bool = False) -> None:
+            self.should_fail = should_fail
+
+        async def _gen(self):
+            if self.should_fail:
+                raise TimeoutError("Groq upstream timed out")
+            yield ChatChunk(id="groq-1", delta=ChoiceDelta(role="assistant", content="Groq fallback ready to help."))
+
+        def chat(self, **_kwargs):
+            return self._gen()
+
+    async def _failing_primary(*_args, **_kwargs):
+        raise RuntimeError("HTTP 429 quota exhausted on Gemini")
+
+    monkeypatch.setattr(Agent.default, "llm_node", _failing_primary)
+
+    llm_breaker = ProviderCircuitBreaker(cooldown_seconds=60.0, clock=lambda: fake_now[0])
+    groq_ok = _MockGroqLLM(should_fail=False)
+    agent = ClinicConcierge(
+        on_telemetry=lambda ev_t, pl, _tid: telemetry_events.append((ev_t, pl)),
+        circuit_breaker=llm_breaker,
+        primary_llm_name="gemini",
+        fallback_llms=[("groq", groq_ok)],
+        on_safe_mode_fallback=lambda rsn: svc.create_handoff_ticket(
+            session_token="sess-cb-1",
+            reason=rsn,
+            intent="llm_fallback_callback",
+            summary_points=["Safe-Mode fallback triggered"],
+            source="LLM_FALLBACK",
+        ),
+    )
+
+    chat_ctx = ChatContext(
+        items=[
+            ChatMessage(role="system", content=["sys"]),
+            ChatMessage(role="user", content=["Mujhe appointment chahiye"]),
+        ]
+    )
+    chunks_tier2 = [c async for c in agent.llm_node(chat_ctx, [], None)]
+    text_tier2 = "".join((c.delta.content or "") for c in chunks_tier2 if getattr(c, "delta", None))
+    assert "Groq fallback ready to help" in text_tier2
+    assert llm_breaker.is_open("gemini") is True
+    assert resolve_llm_chain(llm_breaker, gemini_ready=True, groq_ready=True) == ["groq"]
+
+    # Now make Groq fail too -> Tier 3 Deterministic Safe-Mode (0 tokens) + real SQLite callback ticket
+    groq_ok.should_fail = True
+    chunks_safe = [c async for c in agent.llm_node(chat_ctx, [], None)]
+    text_safe = "".join((c.delta.content or "") for c in chunks_safe if getattr(c, "delta", None))
+    assert SAFE_MODE_CALLBACK_SPEECH in text_safe
+    assert any(ev == "llm_safe_mode" for ev, _ in telemetry_events)
+
+    cb_rows = conn.execute("SELECT * FROM callback_tickets WHERE session_token = 'sess-cb-1'").fetchall()
+    assert len(cb_rows) == 1
+    assert cb_rows[0]["source"] == "LLM_FALLBACK"
+    assert cb_rows[0]["status"] == "PENDING"
+    conn.close()
+
+
+def test_doctor_admin_auth_dashboard_profile_and_tickets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify Doctor Admin PBKDF2 login, rate limit/lockout, IDOR protection, profile updates, and ticket resolution."""
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "doc_admin.db"))
+    monkeypatch.setenv("DOCTOR_ADMIN_PASSWORD", "DocPass#2026")
+    monkeypatch.setenv("VERIDESK_RATE_LIMIT_ENABLED", "0")
+    importlib.reload(main_mod)
+    client = TestClient(main_mod.app)
+
+    # 1. Public doctor roster returns credentials without password hashes
+    pub_res = client.get("/api/doctors/public")
+    assert pub_res.status_code == 200
+    pub_docs = pub_res.json()["doctors"]
+    assert len(pub_docs) == 3
+    assert all("admin_password_hash" not in json.dumps(d) for d in pub_docs)
+    assert any(d["license_number"] == "MMC-2018-44921" for d in pub_docs)
+
+    stored_hash = main_mod.conn.execute("SELECT admin_password_hash FROM doctors WHERE id = 'DOC-MEHTA'").fetchone()[0]
+    assert stored_hash.startswith("pbkdf2_sha256$")
+
+    # 2. Protected routes reject unauthenticated access
+    assert client.get("/api/admin/doctor/dashboard").status_code == 401
+    assert client.put("/api/admin/doctor/profile", json={"qualification": "MD"}).status_code == 401
+    assert client.patch("/api/admin/doctor/tickets/TCK-CB101", json={"status": "RESOLVED"}).status_code == 401
+
+    # 3. Wrong password returns 401; valid password returns 200 + token
+    bad_login = client.post("/api/admin/doctor/login", json={"doctor_id": "DOC-MEHTA", "password": "wrong"})
+    assert bad_login.status_code == 401
+
+    ok_login = client.post("/api/admin/doctor/login", json={"doctor_id": "DOC-MEHTA", "password": "DocPass#2026"})
+    assert ok_login.status_code == 200
+    mehta_token = ok_login.json()["token"]
+    assert mehta_token.startswith("doc_")
+
+    # 4. Dashboard scopes strictly to DOC-MEHTA (bookings + callback_tickets)
+    dash = client.get("/api/admin/doctor/dashboard", headers={"X-Doctor-Token": mehta_token})
+    assert dash.status_code == 200
+    dash_json = dash.json()
+    assert dash_json["doctor"]["id"] == "DOC-MEHTA"
+    assert any(b["id"] == "APT-1001" for b in dash_json["bookings"])
+    assert not any(b["id"] == "APT-1002" for b in dash_json["bookings"])
+    assert any(t["ticket_id"] == "TCK-CB101" and t["status"] == "PENDING" for t in dash_json["callback_tickets"])
+    assert not any(t["ticket_id"] == "TCK-CB102" for t in dash_json["callback_tickets"])
+
+    # 5. IDOR prevention: DOC-SHARMA cannot resolve DOC-MEHTA's ticket TCK-CB101
+    sharma_login = client.post("/api/admin/doctor/login", json={"doctor_id": "DOC-SHARMA", "password": "DocPass#2026"})
+    sharma_token = sharma_login.json()["token"]
+    cross_patch = client.patch(
+        "/api/admin/doctor/tickets/TCK-CB101",
+        json={"status": "RESOLVED"},
+        headers={"X-Doctor-Token": sharma_token},
+    )
+    assert cross_patch.status_code == 403
+
+    # DOC-MEHTA resolves TCK-CB101 -> persists as RESOLVED
+    res_patch = client.patch(
+        "/api/admin/doctor/tickets/TCK-CB101",
+        json={"status": "RESOLVED"},
+        headers={"X-Doctor-Token": mehta_token},
+    )
+    assert res_patch.status_code == 200
+    assert res_patch.json()["ticket"]["status"] == "RESOLVED"
+    resolved_only = client.get(
+        "/api/admin/doctor/dashboard?ticket_status=RESOLVED",
+        headers={"X-Doctor-Token": mehta_token},
+    ).json()["callback_tickets"]
+    assert any(t["ticket_id"] == "TCK-CB101" for t in resolved_only)
+
+    # 6. Profile & schedule update persists in SQLite and appears in public roster
+    open_slot = next(s["slot_id"] for s in dash_json["slots"] if s["status"] == "OPEN")
+    prof_res = client.put(
+        "/api/admin/doctor/profile",
+        headers={"X-Doctor-Token": mehta_token},
+        json={
+            "qualification": "MBBS, MD (Family & General Medicine)",
+            "license_number": "MMC-2018-44921",
+            "license_valid_until": "2031-06-30",
+            "bio_short": "Updated primary care & preventive medicine.",
+            "fee_inr": 550,
+            "slot_updates": [{"slot_id": open_slot, "status": "BLOCKED"}],
+        },
+    )
+    assert prof_res.status_code == 200
+    updated_pub = next(d for d in client.get("/api/doctors/public").json()["doctors"] if d["id"] == "DOC-MEHTA")
+    assert updated_pub["license_valid_until"] == "2031-06-30"
+    assert updated_pub["fee_inr"] == 550
+    assert main_mod.conn.execute("SELECT status FROM slots WHERE id = ?", (open_slot,)).fetchone()["status"] == "BLOCKED"
+
+    # 7. Brute-force protection returns HTTP 429 after 5 failed attempts
+    for _ in range(5):
+        client.post("/api/admin/doctor/login", json={"doctor_id": "DOC-NAIR", "password": "bad"})
+    locked_res = client.post("/api/admin/doctor/login", json={"doctor_id": "DOC-NAIR", "password": "DocPass#2026"})
+    assert locked_res.status_code == 429
+    assert int(locked_res.headers.get("retry-after", "0")) >= 1
+
+
+def test_doctor_cards_telemetry_and_session_input_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify doctor_cards telemetry trigger and call_secret-protected POST /api/session/{token}/input."""
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "cards_test.db"))
+    importlib.reload(main_mod)
+    client = TestClient(main_mod.app)
+
+    emitted: list[tuple[str, dict]] = []
+    agent = ClinicConcierge(on_telemetry=lambda ev_t, pl, _t: emitted.append((ev_t, pl)))
+    agent.reset_for_new_turn()
+    agent.maybe_emit_doctor_cards_for_speech("Which doctor would you like to consult today?")
+    assert any(ev == "doctor_cards" for ev, _ in emitted)
+
+    start = client.post("/api/call/start?dry_run=true").json()
+    sess_tok = start["session_token"]
+    secret = start["call_secret"]
+
+    assert client.post(f"/api/session/{sess_tok}/input", json={"text": "Select Dr. Mehta"}).status_code == 401
+    ok = client.post(
+        f"/api/session/{sess_tok}/input",
+        json={
+            "text": "I'd like to select Dr. Ananya Mehta (MD).",
+            "doctor_id": "DOC-MEHTA",
+            "doctor_name": "Dr. Ananya Mehta (MD)",
+            "call_secret": secret,
+        },
+    )
+    assert ok.status_code == 200
+    evs = client.get(f"/api/session/{sess_tok}").json()["events"]
+    assert any(e["event_type"] == "doctor_selected" and e["payload"]["doctor_id"] == "DOC-MEHTA" for e in evs)
+
+
+def test_ticket_status_standardization_migration_and_analyzer_compat(tmp_path: Path):
+    """Verify idempotent startup migration of legacy CALLBACK TICKET/ACCEPTED rows & analyzer compatibility."""
+    import sqlite3
+    from backend.db import init_db, normalize_ticket_status
+    from backend.analyzer import generate_improvement_proposals, summarize_ticket_counts
+
+    assert normalize_ticket_status("PENDING") == "PENDING"
+    assert normalize_ticket_status("RESOLVED") == "RESOLVED"
+    assert normalize_ticket_status("CALLBACK TICKET") == "PENDING"
+    assert normalize_ticket_status("CALLBACK_TICKET") == "PENDING"
+    assert normalize_ticket_status("ACCEPTED") == "PENDING"
+
+    db_path = str(tmp_path / "legacy_tickets.db")
+    conn = init_db(db_path=db_path, reset=True)
+    # Seed a legacy ACCEPTED handoff ticket and unresolved callback ticket directly cleanly
+    conn.execute("INSERT OR IGNORE INTO call_sessions (session_token, room_name, created_at) VALUES ('s-leg', 'r-leg', '2026-12-01T10:00:00+05:30')")
+    conn.execute(
+        """
+        INSERT INTO handoff_tickets (id, session_token, patient_id, patient_verified, intent, reason, summary_json, status, created_at)
+        VALUES ('TCK-LEG1', 's-leg', 'PAT-101', 1, 'referral', 'Legacy accepted ticket', '{}', 'ACCEPTED', '2026-12-01T10:01:00+05:30')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO callback_tickets (ticket_id, session_token, patient_id, patient_phone, patient_name, doctor_id, reason, status, source, created_at)
+        VALUES ('TCK-RES1', 's-leg', 'PAT-101', '9820111222', 'Aarav', 'DOC-MEHTA', 'Done ticket', 'RESOLVED', 'WAITLIST', '2026-12-01T10:02:00+05:30')
+        """
+    )
+    conn.close()
+
+    # Also verify old DB without CHECK constraint containing 'CALLBACK TICKET' migrates cleanly on init_db(reset=False)
+    raw = sqlite3.connect(db_path)
+    raw.execute("DROP TABLE callback_tickets;")
+    raw.execute(
+        """
+        CREATE TABLE callback_tickets (
+            ticket_id TEXT PRIMARY KEY,
+            session_token TEXT NOT NULL,
+            patient_id TEXT,
+            patient_phone TEXT NOT NULL DEFAULT '',
+            patient_name TEXT NOT NULL DEFAULT 'Caller',
+            doctor_id TEXT NOT NULL DEFAULT 'DOC-MEHTA',
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'ESCALATION',
+            resolved_by TEXT,
+            resolved_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    raw.execute(
+        """
+        INSERT INTO callback_tickets (ticket_id, session_token, doctor_id, reason, status, source, created_at)
+        VALUES ('TCK-SPACE1', 's-leg', 'DOC-MEHTA', 'Legacy space status', 'CALLBACK TICKET', 'ESCALATION', '2026-12-01T10:05:00+05:30')
+        """
+    )
+    raw.execute(
+        """
+        INSERT INTO callback_tickets (ticket_id, session_token, doctor_id, reason, status, source, created_at)
+        VALUES ('TCK-ACC1', 's-leg', 'DOC-MEHTA', 'Legacy accepted status', 'ACCEPTED', 'WAITLIST', '2026-12-01T10:06:00+05:30')
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    migrated = init_db(db_path=db_path, reset=False)
+    for tid in ("TCK-SPACE1", "TCK-ACC1"):
+        row = migrated.execute("SELECT status FROM callback_tickets WHERE ticket_id = ?", (tid,)).fetchone()
+        assert row is not None and row["status"] == "PENDING"
+    leg_row = migrated.execute("SELECT status FROM handoff_tickets WHERE id = 'TCK-LEG1'").fetchone()
+    assert leg_row is not None and leg_row["status"] == "PENDING"
+
+    counts = summarize_ticket_counts(migrated)
+    assert counts["pending"] >= 2 and counts["total"] >= 2
+
+    proposals = generate_improvement_proposals(migrated)
+    assert any(p["target_id"] == "POLICY-HINGLISH-CONFIRM" for p in proposals)
+    migrated.close()
+
+
+@pytest.mark.asyncio
+async def test_multilingual_detection_and_streaming_transcript_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify en/hi/hinglish/mr detection, language_detected telemetry & segment_id streaming persistence."""
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+    from backend.nlu import detect_language
+
+    assert detect_language("Book an appointment with Dr. Mehta tomorrow at 10 AM") == "en"
+    assert detect_language("Kal subah 10 baje Dr. Mehta ka slot book karna hai") == "hinglish"
+    assert detect_language("मुझे कल सुबह 10 बजे डॉक्टर मेहता के साथ अपॉइंटमेंट चाहिए") == "hi"
+    assert detect_language("मला उद्या सकाळी १० वाजता डॉक्टर मेहता यांची अपॉइंटमेंट हवी आहे") == "mr"
+    assert detect_language("mala udya sakali appointment pahije") == "mr"
+    assert detect_language("appointment", stt_lang="mr-IN") == "mr"
+
+    emitted: list[tuple[str, dict, int]] = []
+    agent = ClinicConcierge(on_telemetry=lambda ev_type, payload, tid: emitted.append((ev_type, payload, tid)))
+    await agent.on_user_turn_completed(
+        ChatContext(items=[ChatMessage(role="system", content=["sys"])]),
+        ChatMessage(role="user", content=["मला उद्या सकाळी अपॉइंटमेंट हवी आहे"]),
+    )
+    assert agent.caller_language == "mr"
+    assert any(ev == "language_detected" and p.get("language") == "mr" for ev, p, _ in emitted)
+    assert "आहात" in agent.idle_nudge_phrase()
+    assert "व्यस्त" in agent.idle_disconnect_phrase()
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "lang_stream_test.db"))
+    monkeypatch.setenv("OPERATOR_KEY", "test-op-secret")
+    importlib.reload(main_mod)
+    client = TestClient(main_mod.app)
+
+    start = client.post("/api/call/start?dry_run=true").json()
+    sess_tok = start["session_token"]
+    headers = {"X-Operator-Key": "test-op-secret"}
+
+    lang_ev = client.post(
+        f"/api/internal/session/{sess_tok}/event",
+        headers=headers,
+        json={"event_type": "language_detected", "payload": {"language": "mr", "source": "stt"}, "turn_id": 1},
+    )
+    assert lang_ev.status_code == 200
+
+    p1 = client.post(
+        f"/api/internal/session/{sess_tok}/event",
+        headers=headers,
+        json={
+            "event_type": "transcript",
+            "payload": {"role": "user", "text": "मला उद्या", "segment_id": "seg-mr-1", "final": False, "language": "mr"},
+            "turn_id": 1,
+        },
+    )
+    p2 = client.post(
+        f"/api/internal/session/{sess_tok}/event",
+        headers=headers,
+        json={
+            "event_type": "transcript",
+            "payload": {
+                "role": "user",
+                "text": "मला उद्या सकाळी डॉक्टर मेहता हवे आहेत.",
+                "segment_id": "seg-mr-1",
+                "final": True,
+                "language": "mr",
+            },
+            "turn_id": 1,
+        },
+    )
+    assert p1.status_code == 200 and p2.status_code == 200
+
+    evs = client.get(f"/api/session/{sess_tok}").json()["events"]
+    assert any(e["event_type"] == "language_detected" and e["payload"]["language"] == "mr" for e in evs)
+    seg_evs = [e for e in evs if e["event_type"] == "transcript" and e["payload"].get("segment_id") == "seg-mr-1"]
+    assert len(seg_evs) == 2
+    assert seg_evs[0]["payload"]["final"] is False and seg_evs[0]["payload"]["language"] == "mr"
+    assert seg_evs[1]["payload"]["final"] is True and seg_evs[1]["payload"]["language"] == "mr"
+
+
+def test_audit_remediations_csp_sanitized_500_marathi_gate_and_session_pruning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify P1/P2 audit fixes: Google Fonts CSP, sanitized 500 JSON, Marathi Pre-TTS gate, and expired doctor token pruning."""
+    import importlib
+    import time as pytime
+    from fastapi.testclient import TestClient
+    import backend.main as main_mod
+    from agent.concierge import ClinicConcierge
+
+    # 1. CSP allows Google Fonts CSS + woff2 on FastAPI production build without breaking script-src 'self'
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "audit_fix.db"))
+    importlib.reload(main_mod)
+    test_client = TestClient(main_mod.app, raise_server_exceptions=False)
+    health_res = test_client.get("/api/health")
+    assert health_res.status_code == 200
+    csp = health_res.headers.get("content-security-policy", "")
+    assert "https://fonts.googleapis.com" in csp
+    assert "https://fonts.gstatic.com" in csp
+    assert "script-src 'self'" in csp
+
+    # 2. Sanitized unhandled 500 handler never leaks tracebacks
+    @main_mod.app.get("/api/_test_boom")
+    def _boom_route():
+        raise RuntimeError("secret_internal_db_stack_marker")
+
+    boom_res = test_client.get("/api/_test_boom")
+    assert boom_res.status_code == 500
+    assert "secret_internal_db_stack_marker" not in boom_res.text
+    assert boom_res.json().get("detail")
+
+    # 3. Marathi Pre-TTS gate returns localized Marathi safety & verification strings
+    agent = ClinicConcierge()
+    agent.caller_language = "mr"
+    agent.reset_for_new_turn()
+    msg_unver, allowed_unver, reason_unver = agent.enforce_response_gate("तुमची अपॉइंटमेंट बुक झाले आहे.")
+    assert allowed_unver is False and reason_unver == "NO_CURRENT_TURN_DB_RECEIPT"
+    assert "डेटाबेस" in msg_unver
+    msg_med, allowed_med, reason_med = agent.enforce_response_gate("You should take Paracetamol 500mg twice daily.")
+    assert allowed_med is False and reason_med == "CLINICAL_ADVICE_BLOCKED"
+    assert "१०८" in msg_med
+
+    # 4. Expired doctor admin session tokens are lazily evicted on login when >= 64 sessions exist
+    svc = main_mod.clinic
+    past = pytime.monotonic() - 10.0
+    for i in range(65):
+        svc._doctor_sessions[f"doc_expired_{i}"] = ("DOC-MEHTA", past)
+    login_res = svc.login_doctor("DOC-MEHTA", "ApexDoc#2026", client_ip="127.0.0.99")
+    assert login_res["ok"] is True
+    assert not any(k.startswith("doc_expired_") for k in svc._doctor_sessions)
+
+
+@pytest.mark.asyncio
+async def test_agent_call_hold_pauses_idle_and_suppresses_tts():
+    """Verify call hold pauses inactivity timer, blocks slow fallback speech, and drops outgoing TTS frames."""
+    from livekit.agents.voice.agent import ModelSettings
+
+    agent = ClinicConcierge()
+    assert agent.on_hold is False
+
+    agent.idle_nudge_stage = 1
+    agent.set_hold(True)
+    assert agent.on_hold is True
+    assert agent.speak_slow_fallback_once() is False
+
+    async def _sample_text():
+        yield "Hello caller, please confirm."
+
+    frames = []
+    async for frame in agent.tts_node(_sample_text(), ModelSettings()):
+        frames.append(frame)
+    assert frames == []
+
+    agent.idle_nudge_stage = 1
+    agent.set_hold(False)
+    assert agent.on_hold is False
+    assert agent.idle_nudge_stage == 0
+
+
+def test_self_improvement_validation_safety_and_livekit_cost_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify safe pre-apply draft validation, error-event clustering, task completion rate, and LiveKit cost breakdown."""
+    import importlib
+    from fastapi.testclient import TestClient
+    from agent.worker import _estimate_cost_breakdown
+
+    breakdown = _estimate_cost_breakdown(
+        speech_provider="sarvam",
+        llm_provider="google",
+        stt_seconds=90.0,
+        tts_chars=500,
+        in_tok=2000,
+        cached_tok=1500,
+        out_tok=250,
+        call_duration_seconds=120.0,
+    )
+    assert breakdown["stt_cost_usd"] > 0
+    assert breakdown["tts_cost_usd"] > 0
+    assert breakdown["llm_cost_usd"] > 0
+    assert breakdown["livekit_cost_usd"] > 0
+    assert breakdown["total_cost_usd"] == round(
+        breakdown["stt_cost_usd"]
+        + breakdown["tts_cost_usd"]
+        + breakdown["llm_cost_usd"]
+        + breakdown["livekit_cost_usd"],
+        6,
+    )
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "imp_val.db"))
+    monkeypatch.setenv("OPERATOR_KEY", "test-op-key")
+    import backend.main as bm
+
+    importlib.reload(bm)
+    client = TestClient(bm.app)
+    op_hdr = {"X-Operator-Key": "test-op-key"}
+    try:
+        bm.clinic.register_session("sess-imp", "room-imp")
+        bm.clinic.search_business_facts("Is wheelchair ramp access available?", session_token="sess-imp")
+        bm.log_call_event(bm.conn, "sess-imp", "timeout_unknown", {"slot_id": "SLT-1"}, turn_id=2)
+        client.post(
+            "/api/internal/session/sess-imp/usage",
+            headers=op_hdr,
+            json={
+                "stt_seconds": 60.0,
+                "tts_chars": 300,
+                "llm_input_tokens": 1000,
+                "llm_cached_tokens": 700,
+                "llm_output_tokens": 120,
+                "total_cost_usd": breakdown["total_cost_usd"],
+                "p50_latency_ms": 420.0,
+                "p95_latency_ms": 680.0,
+                "resolved": 1,
+                "resolution_type": "AUTO_RESOLVED",
+                "status": "RESOLVED",
+            },
+        )
+
+        # Operator auth required for analyze/validate/approve/rollback
+        assert client.post("/api/improvements/analyze").status_code == 401
+        an_res = client.post("/api/improvements/analyze", headers=op_hdr)
+        assert an_res.status_code == 200
+        proposals = an_res.json()["proposals"]
+        assert len(proposals) >= 2
+        kb_prop = next(p for p in proposals if p["target_id"] == "KB-ACCESSIBILITY")
+        assert kb_prop["validation"]["valid"] is True
+
+        val_res = client.post(f"/api/improvements/{kb_prop['id']}/validate", headers=op_hdr)
+        assert val_res.status_code == 200
+        assert val_res.json()["valid"] is True
+        assert "clinical_safety_guard" in val_res.json()["checks"]
+
+        # Unsafe draft must be blocked cleanly by validate + approve
+        unsafe_json = '{"action":"upsert_kb_fact","source_id":"KB-UNSAFE","category":"policy","title":"Unsafe","after":"We prescribe 500mg antibiotic dosage directly."}'
+        bm.conn.execute(
+            """
+            INSERT INTO improvement_proposals
+            (id, created_at, cluster_theme, evidence_sessions_json, target_type, target_id,
+             proposed_diff_json, generated_test_json, baseline_score, candidate_score, status, previous_snapshot_json)
+            VALUES ('IMP-BAD', '2026-12-05T00:00:00+05:30', 'Unsafe test', '[]', 'kb_fact', 'KB-UNSAFE', ?, ?, 0.5, 0.9, 'DRAFT', '{}')
+            """,
+            (unsafe_json, '{"id":"REG-BAD","scenario":"test","expected_source_id":"KB-UNSAFE"}'),
+        )
+        bm.conn.commit()
+        assert client.post("/api/improvements/IMP-BAD/validate", headers=op_hdr).json()["valid"] is False
+        assert client.post("/api/improvements/IMP-BAD/approve", headers=op_hdr).status_code == 400
+
+        # Valid draft approves cleanly + overview exposes completion rate and cost model
+        assert client.post(f"/api/improvements/{kb_prop['id']}/approve", headers=op_hdr).status_code == 200
+        ov = client.get("/api/overview").json()
+        assert ov["metrics"]["task_completion_rate_pct"] == 100.0
+        assert "LiveKit" in ov["metrics"]["cost_model"]
+
+        assert client.post(f"/api/improvements/{kb_prop['id']}/rollback", headers=op_hdr).status_code == 200
+    finally:
+        bm.conn.close()
+
+
+def test_demo_reset_in_place_concurrency_and_state_clear(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify POST /api/demo/reset resets in place on the shared WAL conn without closing live handles."""
+    import importlib
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "reset_conc.db"))
+    monkeypatch.setenv("OPERATOR_KEY", "test-op-key")
+    monkeypatch.setenv("DOCTOR_ADMIN_PASSWORD", "test-doc-pw")
+    import backend.main as bm
+
+    importlib.reload(bm)
+    client = TestClient(bm.app)
+    op_hdr = {"X-Operator-Key": "test-op-key"}
+    try:
+        login = client.post("/api/admin/doctor/login", json={"doctor_id": "DOC-MEHTA", "password": "test-doc-pw"})
+        assert login.status_code == 200
+        tok = login.json()["token"]
+        initial_conn = bm.conn
+
+        def _worker(i: int) -> int:
+            if i % 3 == 0:
+                return client.post("/api/demo/reset", headers=op_hdr).status_code
+            r = client.post(
+                f"/api/internal/session/sess-conc-{i}/event",
+                headers=op_hdr,
+                json={"event_type": "transcript", "payload": {"role": "user", "text": f"hi {i}"}, "turn_id": 1},
+            )
+            return r.status_code
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            codes = list(pool.map(_worker, range(18)))
+        assert all(c == 200 for c in codes)
+        assert bm.conn is initial_conn
+        assert client.get("/api/admin/doctor/dashboard", headers={"X-Doctor-Token": tok}).status_code == 401
+    finally:
+        bm.conn.close()
+
+
+def test_deepgram_ttsv2_flux_marathi_routing_stt_hints_and_aura_fallback(monkeypatch: pytest.MonkeyPatch):
+    """Verify Deepgram TTSv2 flux-anjali-hi upgrade, Marathi routing, STT multi hints, and aura-2 fallback."""
+    from livekit.plugins import deepgram
+    from agent.concierge import ClinicConcierge
+    from agent.providers import build_stt, build_tts, resolve_deepgram_tts_model
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-test")
+    monkeypatch.setenv("DEEPGRAM_TTS_MODEL", "aura-2-andromeda-en")
+    monkeypatch.delenv("DEEPGRAM_MARATHI_TTS_MODEL", raising=False)
+
+    assert resolve_deepgram_tts_model("en") == "flux-anjali-hi"
+    assert resolve_deepgram_tts_model("mr") == "flux-anjali-hi"
+    tts_inst = build_tts("deepgram")
+    assert type(tts_inst).__name__ == "TTSv2"
+    assert tts_inst.model == "flux-anjali-hi"
+
+    monkeypatch.setenv("DEEPGRAM_MARATHI_TTS_MODEL", "flux-custom-mr")
+    assert resolve_deepgram_tts_model("mr") == "flux-custom-mr"
+    assert build_tts("deepgram", language="mr").model == "flux-custom-mr"
+
+    stt_inst = build_stt("deepgram")
+    assert stt_inst._opts.language == "multi"
+    assert getattr(stt_inst._opts, "language_hint", None) == ["en", "hi", "mr"]
+
+    # Graceful fallback to aura-2 when TTSv2 raises
+    def _boom(*_a, **_kw):
+        raise RuntimeError("TTSv2 init failed")
+
+    monkeypatch.setattr(deepgram, "TTSv2", _boom)
+    fallback_tts = build_tts("deepgram")
+    assert type(fallback_tts).__name__ == "TTS"
+    assert fallback_tts.model == "aura-2-andromeda-en"
+
+    # Concierge Marathi spoken numbers/dates prompt rule
+    agent = ClinicConcierge(tools=[])
+    assert "Marathi Spoken Clarity" in agent.instructions
+    assert "पाचशे रुपये" in agent.instructions
 
 
 

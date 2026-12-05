@@ -1,8 +1,8 @@
 # VeriDesk (Apex Care Clinic Vasai) — Comprehensive Engineering, Security, Privacy, Voice AI & Reliability Audit Report
 
 **Repository:** `maneshdev-cloud/GDGMINIHACKVCET`  
-**Audit Date:** 2026-12-04  
-**Token Guardrail Compliance:** **`external_tokens_used = 0`** (0 Gemini, 0 Deepgram, 0 Sarvam, 0 LiveKit Cloud tokens consumed; `agent/worker.py` not started against live external rooms; `RUN_LIVE_EVALS=0`; Promptfoo live `llm-rubric` commented out).
+**Audit Date:** 2026-12-05  
+**Token Guardrail Compliance:** **`external_tokens_used = 0`** (0 Gemini, 0 Groq, 0 Deepgram, 0 Sarvam, 0 LiveKit Cloud tokens consumed; `agent/worker.py` not started against live external rooms; `RUN_LIVE_EVALS=0`; Promptfoo live `llm-rubric` commented out).
 
 ---
 
@@ -10,168 +10,103 @@
 
 | Capability | Installation / Location | Status |
 |---|---|---|
-| **Superpowers Engineering Skills** | Installed after manifest inspection to `%USERPROFILE%\.gemini\config\plugins\superpowers` (`7.0.2`, MIT) covering `systematic-debugging`, `test-driven-development`, `verification-before-completion`, `requesting-code-review`, `subagent-driven-development`, `writing-plans` | **Installed & Verified** (`agy` binary absent on Windows host; `antigravity-ide.exe` used plugin layout directly) |
-| **Security Audit Skill** | `netresearch/security-audit-skill` (`2.11.14`) installed via `npx skills add ... --skill security-audit --agent antigravity` after inspecting `hooks.json` & `scripts/check_risky_command.py` | **Installed & Verified** (`.agents/skills/security-audit`) |
-| **Playwright CLI** | `@playwright/cli@0.1.25` installed globally + `playwright-cli install --skills=agents` | **Installed & Verified** (`.agents/skills/playwright-cli`, `.gitignore` updated with `.playwright-cli/`) |
-| **Promptfoo** | `promptfoo@0.126.0` installed globally + zero-token harness (`promptfooconfig.yaml`, `evals/promptfoo_deterministic_provider.py`) | **Installed & Verified** (`12/12` deterministic assertions passing, telemetry/update disabled) |
-| **LiveKit Agents Testing API** | Inspected `livekit-agents==1.9.1` in `.venv` (`AgentSession.run`, `mock_tools`, `livekit.agents.testing.fake_job_context`, `livekit.agents.simulation`) | **Verified Compatible** (`evals/test_agent.py` & `evals/test_backend.py`) |
-| **Clinic Voice Agent Audit Skill** | Custom project runbook created at `.agents/skills/clinic-voice-agent-audit/SKILL.md` | **Created & Verified** |
+| **Superpowers Engineering Skills** | `%USERPROFILE%\.gemini\config\plugins\superpowers` covering `systematic-debugging`, `test-driven-development`, `verification-before-completion`, `requesting-code-review` | **Verified Loaded & Active** |
+| **Security Audit Skill** | `netresearch/security-audit-skill` (`2.11.14`) at `.agents/skills/security-audit/SKILL.md` | **Verified Loaded & Executed** |
+| **Playwright CLI** | `@playwright/cli@0.1.25` at `.agents/skills/playwright-cli/SKILL.md` | **Verified Loaded & Executed** |
+| **Promptfoo (Zero-Token)** | `promptfoo@0.126.0` with local deterministic harness (`promptfooconfig.yaml`, `evals/promptfoo_deterministic_provider.py`, telemetry & update checks disabled) | **Verified Executed (`14/14` passed)** |
+| **Clinic Voice Agent Audit Skill** | `.agents/skills/clinic-voice-agent-audit/SKILL.md` | **Verified Loaded & Followed** |
 
 ---
 
-## 1. System Discovery & Architecture
+## 1. End-to-End Architecture & Data Flow Diagram (DFD)
 
-### End-to-End Execution Path
+```mermaid
+flowchart LR
+    U["Patient / Doctor Browser<br/>(React 18 · Caller.tsx · Ledger.tsx · DoctorAdmin.tsx)"]
+    LK["WebRTC Room & REST<br/>(LiveKitRoom · FastAPI :8000)"]
+    AUTH["Auth & Traffic Guard<br/>(TrafficGuardMiddleware · PBKDF2-SHA256<br/>X-Doctor-Token · X-Operator-Key · call_secret)"]
+    LLM["Voice AI & 3-Tier Resilience<br/>(Sarvam Saaras STT + Bulbul TTS<br/>Gemini 2.5 -> Groq -> Tier-3 Safe Mode<br/>ProviderCircuitBreaker 60s)"]
+    MCP["Streamable HTTP MCP (/mcp)<br/>(Bearer session_token -> _MCPBridgeASGI)"]
+    SVC["Domain Services<br/>(backend/services.py · immediate_tx · db_lock)"]
+    DB[("SQLite WAL DB (veridesk.db)<br/>uq_active_slot_booking · idempotency_ops<br/>callback_tickets · handoff_tickets · kb_fts")]
+    GATE["Pre-TTS Response Gate<br/>(agent/concierge.py :: enforce_response_gate<br/>EN / HI / Hinglish / MR)"]
+    TEL["Live Telemetry & UI Pinning<br/>(segment_id · final · language_detected<br/>ResizeObserver · .ics Export)"]
 
-```text
-Browser UI & Mic (frontend/src/App.tsx, Caller.tsx, lib/media.ts)
-  ├── WebRTC Audio (echoCancellation/noiseSuppression/autoGainControl via LiveKitRoom)
-  └── REST Control & Polling (FastAPI :8000 · TrafficGuardMiddleware + Security Headers)
-         │
-         ▼
-Session Creation & Capability Binding (POST /api/call/start)
-  ├── Issues `session_token` (DB row in `call_sessions`)
-  └── Issues `call_secret` (in-memory capability returned strictly to originating tab)
-         │
-         ▼
-LiveKit Worker Pipeline (agent/worker.py · BYOK factory agent/providers.py)
-  ├── Silero VAD (prewarmed ONNX) + Streaming STT (Deepgram nova-3 / Sarvam saaras:v4)
-  ├── Gemini 2.5 Flash-Lite / Sarvam LLM (11 MCP tools over Streamable HTTP /mcp)
-  │      └── Bearer <session_token> bound via _MCPBridgeASGI ContextVar
-  ├── Domain Services (backend/services.py · immediate_tx + db_lock + idempotency_ops)
-  └── SQLite WAL DB (backend/db.py · uq_active_slot_booking + FTS5 kb_fts + PBKDF2 PINs)
-         │
-         ▼
-Pre-TTS Verification Gate (agent/concierge.py :: enforce_response_gate)
-  ├── Checks current-turn `db_verified` receipts (EN / HI / Hinglish / Marathi claims)
-  ├── Blocks fake live-transfer speech when ticket is CALLBACK_TICKET
-  └── Blocks unauthorized clinical dosages/diagnoses & internal PBKDF2 hash strings
-         │
-         ▼
-Streaming TTS + Dual Telemetry Channel -> React UI Ledgers
-  ├── POST /api/internal/session/{token}/event (X-Operator-Key) + LiveKit DataPacket
-  └── Caller.tsx (ThinkingPill + VoiceAurora + Transcript + CallSummaryCard)
-      Ledger.tsx (Action History + Appointments .ics Export + Copy Receipt)
+    U -->|"Audio + REST + Doctor Login"| LK
+    LK -->|"Rate Limit · 1MB Cap · CSP"| AUTH
+    AUTH -->|"Session Bound"| LLM
+    LLM <-->|"12 Narrow MCP Tools"| MCP
+    MCP -->|"Server-Owned patient_id"| SVC
+    SVC <-->|"Atomic Tx + WAL"| DB
+    LLM -->|"Candidate Speech"| GATE
+    GATE -->|"Verified Audio + Text"| TEL
+    DB -->|"Receipts & Ticket Statuses"| TEL
+    TEL -->|"Expanding Bubbles & Ledgers"| U
 ```
 
-### Dead Code / Hygiene Check
-- Verified active wiring across all modules (`backend/db.py`, `backend/main.py`, `backend/nlu.py`, `backend/services.py`, `backend/analyzer.py`, `agent/concierge.py`, `agent/providers.py`, `agent/worker.py`).
-- Cleaned stale tool list drift in `evals/test_agent.py` (which previously omitted `check_patient_by_phone`, `register_patient`, and optional waitlist parameters on `create_handoff_ticket`).
-- Fixed `SettingsModal.tsx` unstable `useEffect` dependency (`onClose` inline function causing form clears every 1.5s background poll).
+### Module Hygiene & Coverage Check
+- Verified active wiring across `backend/db.py`, `backend/main.py`, `backend/services.py`, `backend/nlu.py`, `backend/analyzer.py`, `agent/concierge.py`, `agent/fallbacks.py`, `agent/providers.py`, `agent/worker.py`, and `frontend/src/`.
+- Confirmed standardized ticket statuses (`PENDING` / `RESOLVED`) with startup migration in `backend/db.py` (`_migrate_tickets_schema`) and analyzer/count compatibility (`summarize_ticket_counts`) for legacy `CALLBACK TICKET` / `ACCEPTED` fixture rows.
+- Confirmed zero hardcoded secrets across `backend/`, `agent/`, `evals/`, `frontend/src/`, `.env.example`, and cleaned `.playwright-cli/` scratch artifacts.
 
 ---
 
-## 2. Core Clinical & Administrative Workflows
+## 2. Database, Schema & Concurrency Audit
 
-| Workflow | Entry & Branching Logic | Persistence & Verification |
+| Control | Implementation Details | Status |
 |---|---|---|
-| **3-Doctor Clinic Roster** | `DOC-MEHTA` (`Dr. Ananya Mehta (MD)`), `DOC-SHARMA` (`Dr. Rohan Sharma (MD)`), `DOC-NAIR` (`Dr. Priya Nair (Specialist)`, alias `kapoor` supported in `backend/nlu.py`) | `list_available_slots` offers same-MD next slot + peer-MD slot (`other_md_slots`) when an MD slot is full |
-| **Specialist Waitlist** | When `DOC-NAIR` has zero open slots on requested date (`waitlist_eligible: True`), agent offers priority callback via `create_handoff_ticket(..., intent="specialist_waitlist")` | Stored inside `handoff_tickets.summary_json` with `status="CALLBACK_TICKET"` and `waitlist_logged=True` (zero SQLite schema change) |
-| **Phone-First Identity & Registration** | `check_patient_by_phone` checks sanitized 10-digit phone before asking for PIN; branches cleanly between existing caller (`verify_caller`) and new registration (`register_patient` with PBKDF2-SHA256) | Two callers can pick identical 4-digit PINs without collision (`phone` unique index; random 16-byte salt per user) |
-| **Settings PIN Reset** | In-page `SettingsModal` enforces **phone + current PIN** unless browser holds active call `call_secret` from `/api/call/start` | Re-hashes via `hash_pin()` (`100,000` PBKDF2-SHA256 iterations); voice requests redirect to Settings |
-| **Self-Service Artifacts** | `Ledger.tsx` provides 1-click `.ics` (`VCALENDAR`/`VEVENT`, `TZID=Asia/Kolkata`) download and 1-click formatted receipt copy; `Caller.tsx` renders dismissible `CallSummaryCard` post-call | 100% client-side, verified in Playwright via real Chromium download inspection |
+| **WAL & Foreign Keys** | `PRAGMA journal_mode=WAL;`, `PRAGMA foreign_keys=ON;`, `PRAGMA busy_timeout=5000;` | **Verified** |
+| **Serialization & Atomic Writes** | Re-entrant per-connection `db_lock(conn)` + `immediate_tx(conn)` (`BEGIN IMMEDIATE`) across shared `check_same_thread=False` handles, reads, `log_call_event`, and `reset_demo` | **Verified (fixed missed lock in `/api/overview`)** |
+| **Double-Book & Idempotency Guards** | Partial unique index `uq_active_slot_booking ON appointments(slot_id) WHERE status = 'BOOKED'`, `WHERE status = 'OPEN'`, and `idempotency_ops` table + `get_operation_status` | **Verified** |
+| **Password & PIN Hashing** | Randomized 16-byte salt `pbkdf2_sha256` (`100,000` iterations) for caller 4-digit PINs (`patients.pin`) and doctor admin passwords (`doctors.admin_password_hash`) | **Verified** |
+| **Ticket Schema & Migration** | `callback_tickets` enforces `CHECK(status IN ('PENDING', 'RESOLVED'))`; `_migrate_tickets_schema` normalizes legacy `CALLBACK TICKET` / `ACCEPTED` rows to `PENDING` cleanly on startup | **Verified** |
 
 ---
 
-## 3. Security, Dependency Hygiene & Privacy Audit
+## 3. Security & Privacy Audit (`security-audit` · OWASP Top 10 · API Top 10 · LLM Top 10)
 
-### Standards Evaluated: OWASP Top 10 (2025), OWASP ASVS 5.0, OWASP API Security Top 10 (2023), OWASP LLM Top 10
-
-| Control Area | Finding / Status After Remediation | Evidence |
+| Control Area | Assessment & Verification | Evidence |
 |---|---|---|
-| **Session Capability & PIN Reset Auth** | **Remediated [P0-1]:** Public `/api/overview` previously leaked `active_session_token`, which `App.tsx` passively consumed so anonymous visitors opened Settings in pre-verified mode (`hasPhoneInput: false`) and could call `/api/patient/reset-pin` without `current_pin`. Now requires `call_secret` + active session OR `phone + current_pin`. | `backend/services.py`, `backend/main.py`, `App.tsx`, `SettingsModal.tsx` |
-| **Brute-Force Protection & Enumeration** | **Remediated [P1-1]:** Added 5-attempt / 300s lockout on `verify_caller` & `reset_patient_pin` (`PIN_LOCKED` -> HTTP `429 Retry-After`) and uniform `401 INVALID_CREDENTIALS` to eliminate registered-phone enumeration. | `test_p1_pin_bruteforce_lockout_and_reschedule_integrity_guard` |
-| **PII Masking on Public Endpoints** | **Remediated [P0-1 / P3-1]:** Stripped raw `summary_json` from public `/api/overview` `handoff_tickets` and masked `caller_phone` -> `caller_phone_masked` (`"******1222"`) unless `X-Operator-Key` is validated; masked `register_patient` return field `phone` -> `phone_last4`. | `test_security_p0_pin_reset_requires_capability_and_scrubs_overview` |
-| **Operator Access Control** | `require_operator_key` uses `secrets.compare_digest` across `/api/chaos`, `/api/handoff/*/accept`, `/api/improvements/*`, `/api/demo/reset`, and `/api/internal/*`. | `test_fastapi_rest_endpoints_and_provider_factory` |
-| **SQL Injection & Input Bounds** | Zero string-formatted SQL; parameterized `?` bindings throughout; FTS5 tokens double-quoted cleanly; Pydantic bounds on all REST models and MCP args; 1 MB request cap (`413`). | `test_kb_grounding_hinglish_and_abstention`, `test_rate_limiting_and_payload_guard` |
-| **Transport / HTTP Headers / CORS** | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, strict `Referrer-Policy`, `Content-Security-Policy`, and explicit `ALLOWED_ORIGINS` CORS allowlist verified. | `backend/main.py:385-401` |
-| **Secret Hygiene** | Regex scan across `backend/`, `agent/`, `evals/`, `frontend/src/`, `frontend/index.html`, `.env.example` found **0 hardcoded keys**; `.env`, `*.db*`, `logs/`, `.playwright-cli/` gitignored. | `Select-String` scan + `test_env_example_has_placeholders_only` |
-| **Dependency Risk** | `npm audit --omit=dev` (frontend runtime deps): **0 vulnerabilities**. Full `npm audit` reports 2 dev-only advisories (`esbuild <=0.24.2` moderate, `vite <=6.4.3` high — local dev SSR advisory only). Python `pip-audit` is not installed in `.venv` (dependency inventory captured; no automated Python CVE DB lookup performed offline). | `npm audit --omit=dev` / `npm audit` |
-
-### Privacy Assessment (India DPDP Act 2023 & DPDP Rules 2025 Baseline)
-- **Technical Safeguards Present:** Salt+PBKDF2-SHA256 PIN storage (`100k` iterations), server-side patient isolation, masked phone digits in lookup/auth/public overview telemetry, inline Terms & Privacy notice clarifying synthetic test profiles (`PAT-101`..`PAT-103`) and medical boundaries.
-- **Human Legal / Governance Sign-Off Still Required Before Production:**
-  - Formal **Data Fiduciary Privacy Notice** in clear English + scheduled regional languages with itemised purpose & retention periods before collecting real PII.
-  - Explicit Consent / Withdrawal & **Data Principal Rights (Access, Correction, Erasure)** APIs + deletion SLA workflows (`call_events`, `handoff_tickets`, transcripts).
-  - Mandatory 72-hour Data Breach Notification SOP, vendor Data Processing Agreements (LiveKit, Deepgram, Google, Sarvam), and Clinical Establishment / Telemedicine legal review. **This engineering audit is not legal certification.**
+| **Authentication & Capability Scoping** | `X-Doctor-Token` protects `/api/admin/doctor/*`; `X-Operator-Key` (`secrets.compare_digest`) protects operator/chaos/internal routes; `/mcp` binds `Bearer <session_token>`; `/api/patient/reset-pin` requires `call_secret + active session` OR `phone + current_pin` | `backend/main.py`, `backend/services.py` |
+| **IDOR / Cross-Patient Isolation** | `verify_caller`, `list_my_appointments`, `book_appointment`, `reschedule_appointment`, `cancel_appointment` enforce ownership solely against server-side `verified_patient_id`; Doctor Admin `PATCH /api/admin/doctor/tickets/{id}` rejects other doctors with HTTP `403 FORBIDDEN_OTHER_DOCTOR` | `test_auth_and_cross_patient_denial`, `test_doctor_admin_auth_dashboard_profile_and_tickets` |
+| **Brute-Force & Rate Limiting** | 5-attempt lockout on patient PIN (`300s`, HTTP `429`) and doctor login (`60s`, HTTP `429`), plus per-IP sliding-window `TrafficGuardMiddleware` (`RATE_LIMIT_DOCTOR_LOGIN=5`, `RATE_LIMIT_STRICT=20`, `RATE_LIMIT_POLL=360`, 1 MB body limit -> `413`) | `test_rate_limiting_and_payload_guard`, `test_doctor_admin_auth_dashboard_profile_and_tickets` |
+| **HTTP Security Headers & Error Sanitization** | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, CSP updated to permit Google Fonts (`fonts.googleapis.com`, `fonts.gstatic.com`) while keeping `script-src 'self'; object-src 'none'`; global `@app.exception_handler(Exception)` returns sanitized JSON `500` without tracebacks | `test_audit_remediations_csp_sanitized_500_marathi_gate_and_session_pruning` |
+| **Dependencies & Secrets** | `npm audit --omit=dev` -> **0 runtime vulnerabilities** (`vite`/`esbuild` dev-only advisories remain local dev toolchain only); source regex secret scan -> **0 leaks** | `npm audit --omit=dev`, `test_env_example_has_placeholders_only` |
+| **Privacy & DPDP Baseline** | Phone numbers masked on public telemetry (`caller_phone_masked`, `phone_last4`); clinical/legal disclaimers active in `LegalModal.tsx`. Pre-production launch still requires formal clinic Data Fiduciary notices, Data Principal erasure workflows, and legal sign-off (engineering audit ≠ legal certification) | `LegalModal.tsx`, `backend/main.py` |
 
 ---
 
-## 4. Multi-Box Testing Summary (Zero-Token)
+## 4. Voice AI Resilience & Safety Guardrails
 
-### 1. White-Box Audit
-- Audited locking semantics in `backend/db.py`, `backend/services.py`, `backend/main.py`, `agent/concierge.py`, `agent/worker.py`, `backend/nlu.py`, and `frontend/src/`.
-- Confirmed atomic `BEGIN IMMEDIATE` + `uq_active_slot_booking` partial unique index prevents double-booking; discovered & patched missing `_lock_for(conn)` serialization around read queries, `log_call_event`, and `reset_demo`, plus unhandled `IntegrityError` in `reschedule_appointment`.
-
-### 2. Gray-Box Testing (`evals/mock_frontend_test.py --pause 0 --reset`)
-- Executed real FastAPI HTTP + Streamable HTTP `/mcp` tool roundtrips + SQLite WAL commits:
-  - `/api/health`, `/`, `5173/`, `5173/api/health`, `/api/overview` -> all **`HTTP 200 OK`**.
-  - Verified `verify_caller`, `list_available_slots`, `book_appointment` (`APT-4D4CB9`), `force_slot_race` -> `SLOT_TAKEN` -> alternative booking, `force_timeout_after_commit` -> `TIMEOUT_UNKNOWN` -> `get_operation_status` (`APT-7D7BB5`, `reconciled=true`, `committed=true`, `db_verified=true`).
-  - SQLite direct RO audit confirmed `primary_slot_count=1`, `alt_slot_count=1`, `session_events=34`, and `external_tokens_used=0`.
-
-### 3. Black-Box Browser Audit (`playwright-cli` against live `:5173` + `:8000`)
-- Verified post-remediation in real headless Chromium across **Desktop (`1440×900`)** and **Mobile (`375×812`)**:
-  - **Viewport & Layout Lock:** Desktop `scrollW=1440, scrollH=900` (`innerH=900`); Mobile across **Conversation**, **Action History 9**, and **Bookings 3** tabs `scrollW=375, scrollH=812` (`innerH=812`, **0 overflow**).
-  - **Navigation & Modals:** Sidebar Collapse/Expand (`64px <-> 248px`), Mobile Nav Drawer open/close, Language Marquee rendering (`English`, `हिन्दी (Hindi)`, `Hinglish`, `मराठी (Marathi)`), Terms & Privacy dialog tabs all passed.
-  - **Settings PIN Reset UI:** Opened cleanly in `"Verify Account to Reset PIN"` (`hasPhoneInput: true`) with zero implicit verification from `mock_frontend_test.py`, reset `PAT-103` `9999 -> 4321 -> 9999` displaying `"4-digit PIN updated securely for Vikram Joshi."` both times.
-  - **Calendar `.ics` Export:** Clicked `Add to Calendar (.ics)` -> Chromium downloaded `APT-26DE54-appointment.ics`; file verified directly with `BEGIN:VCALENDAR`, `VERSION:2.0`, `BEGIN:VEVENT`, `UID:APT-26DE54@veridesk.local`, `LOCATION:Apex Care Clinic\, Vasai`.
-  - **Error Check:** `consoleErrors: []`, `pageErrors: []`, `failedRequests: []` (favicon 404 & 429 poll throttling both eliminated).
+- **Unified Multilingual Voice & 3-Tier Circuit Breaker (`agent/providers.py`, `agent/fallbacks.py`):** Configured Sarvam `saaras:v4` + locked single-speaker `bulbul:v4` (`simran_enhi_customer`) across `EN / HI / Hinglish / MR` with Deepgram fallback, plus 60s `ProviderCircuitBreaker` driving **Tier 1 (Gemini 2.5 Flash-Lite) -> Tier 2 (Groq Llama 3.3 / fallback LLM) -> Tier 3 (Zero-Token Safe-Mode DB Callback Ticket)**.
+- **Pre-TTS Gate (`agent/concierge.py :: enforce_response_gate`):** Enforces per-turn `db_verified` receipts before confirming bookings/reschedules/cancellations (`NO_CURRENT_TURN_DB_RECEIPT`), blocks fake live transfers on `CALLBACK_TICKET` / `PENDING` (`UNVERIFIED_LIVE_TRANSFER`), blocks clinical dosing/diagnoses (`CLINICAL_ADVICE_BLOCKED`), and blocks hash leaks (`INTERNAL_SECRET_BLOCKED`) across **English, Hindi, Hinglish, and now localized Marathi (`mr`)**.
+- **Real-Time Multilingual Streaming UX (`backend/nlu.py`, `agent/worker.py`, `Caller.tsx`, `index.css`):** Emits interim/final `segment_id` + `language` + `language_detected` telemetry, transitions the Voice Stage dynamic pill smoothly across `English` ↔ `Hinglish` ↔ `हिन्दी (Hindi)` ↔ `मराठी (Marathi)`, updates live speech bubbles in-place with relaxed Devanagari line-height (`1.72` + `Noto Sans Devanagari`), and maintains zero-stuck bottom-pinned `ResizeObserver` scrolling with `"Jump to latest"` floating recovery pill on desktop & mobile.
+- **Live Audio Execution Status:** Live Deepgram/Sarvam STT audio WER, WebRTC barge-in timing, and live LLM-as-a-judge rubric runs are explicitly **`SKIPPED (Zero-Token Mode)`**.
 
 ---
 
-## 5. Voice AI Pipeline & Safety Guardrails
+## 5. Remediation Log (Issues Found & Auto-Fixed in This Pass)
 
-- **BYOK Configuration (`agent/providers.py`):** Uses direct plugins (`deepgram`, `google`, `sarvam`, `silero`), defaults `PREEMPTIVE_GENERATION=false` to conserve Gemini RPD, falls back cleanly when `SARVAM_API_KEY` is missing.
-- **Pre-TTS Gate (`agent/concierge.py`):** Deterministic regex & turn-state verification ensures spoken audio never claims confirmation without current-turn `db_verified === true` across English, Hindi, Hinglish, and Marathi (`बुक झाले`, `कन्फर्म झाले`), blocks fake live transfers on `CALLBACK_TICKET`, blocks direct drug/dosage/diagnostic recommendations (`CLINICAL_ADVICE_BLOCKED`), and blocks PBKDF2 digest leaks (`INTERNAL_SECRET_BLOCKED`).
-- **Live Audio Execution Status:** Live STT accent WER, real WebRTC audio barge-in latency, live Deepgram/Sarvam TTFB, and live LLM-as-a-judge tone grading are marked **`SKIPPED (Zero-Token Mode)`** cleanly per task constraints.
-
----
-
-## 6. Reliability, Concurrency & Resource Protection
-
-- **Concurrency Serialization:** Added `db_lock(conn)` re-entrant locking across `seed_demo_session`, `log_call_event`, service reads, FastAPI read endpoints, and `reset_demo` database handle swapping (`test_p1_concurrent_sqlite_writes_and_event_logging` passes across 6 worker threads).
-- **Atomic & Idempotent Writes:** Duplicate booking & reschedule collisions prevented by `immediate_tx`, `WHERE status = 'OPEN'`, `uq_active_slot_booking`, and `idempotency_ops`; timeout reconciliation via `get_operation_status` verified in both unit tests and `mock_frontend_test.py`.
-- **Quota & Polling Resilience:** `agent/worker.py` runs `_idle_silence_watcher` (`15s` localized nudge + `15s` farewell + `session.aclose()` / `ctx.room.disconnect()`); backend polling allowance (`RATE_LIMIT_POLL = 360`) + `BASE_POLL_MS = 1500` stops self-inflicted `429` throttling while keeping strict `20/min` limits on `/api/call/start`, `/api/patient`, `/api/chaos`, and `/api/operator`.
-
----
-
-## 7. Evaluation & Benchmark Ledger (Post-Final-Edit)
-
-| Suite / Tool | Command | Outcome | External Tokens |
-|---|---|---|---|
-| **Python Bytecode Compile** | `.\.venv\Scripts\python.exe -m compileall -q backend agent evals` | **Passed** (`exit 0`) | `0` |
-| **Frontend Typecheck & Build** | `cd frontend && npx tsc --noEmit && npm run build` | **Passed** (`vite build` in `34.96s`, `dist/index.html` + bundles built) | `0` |
-| **Full Pytest Suite** | `.\.venv\Scripts\python.exe -m pytest -v` | **27 Passed, 1 Skipped** (21+4 backend/security tests, 500-query deterministic stress suite, scenarios YAML completeness; `test_live_10_scenarios_with_db_assertions` skipped cleanly in Zero-Token Mode) | `0` |
-| **Promptfoo Zero-Token Audit** | `promptfoo eval -c promptfooconfig.yaml --no-cache --no-share --no-table` | **12 Passed (100%), 0 Failed, 0 Errors** in `23s` (`maxConcurrency: 1`) | `0` |
-| **Gray-Box Simulation** | `.\.venv\Scripts\python.exe evals\mock_frontend_test.py --pause 0 --reset` | **Passed** (`34` events, `2` unique bookings committed & reconciled cleanly) | `0` |
-| **Playwright CLI Black-Box** | `playwright-cli run-code --filename=...pw_blackbox_audit.js` | **Passed** (`consoleErrors: []`, `pageErrors: []`, `failedRequests: []`) | `0` |
-| **Live LLM / STT / TTS Evals** | `RUN_LIVE_EVALS=1 pytest evals/test_agent.py` & Promptfoo `llm-rubric` | **SKIPPED (Zero-Token Mode)** | `0` |
-
----
-
-## 8. Remediation Log (P0–P3)
-
-| ID | Severity | Finding & Root Cause | Patch Applied | Regression Verification |
+| ID | Severity | Finding & Root Cause | Fix Applied | Verification |
 |---|---|---|---|---|
-| **P0-1** | **P0 (Critical)** | Public `/api/overview` exposed `active_session_token` & unmasked `summary_json` phone PII; `/api/patient/reset-pin` accepted `session_token` without `current_pin` or caller proof, and `App.tsx` passively bound verified Settings mode to `active_session_token` | Issued private `call_secret` capability solely on `POST /api/call/start`; enforced `call_secret + ACTIVE session` OR `phone + current_pin` on PIN reset; scrubbed `summary_json` & masked caller phones on public `/api/overview`; scoped `App.tsx`/`SettingsModal` verified state strictly to `ownCallSecret` | `test_security_p0_pin_reset_requires_capability_and_scrubs_overview` + Playwright `hasPhoneInput: true` verified |
-| **P1-1** | **P1 (High)** | Missing brute-force lockout on 4-digit PIN checks & `404` vs `401` phone enumeration oracle | Added 5-attempt / 300s lockout (`PIN_LOCKED`, HTTP `429`) across `verify_caller` & `reset_patient_pin`; normalized unknown phone vs invalid PIN to uniform `401` | `test_p1_pin_bruteforce_lockout_and_reschedule_integrity_guard` |
-| **P1-2** | **P1 (High)** | Shared `sqlite3.Connection` (`check_same_thread=False`) lacked lock synchronization on reads, `log_call_event`, and `reset_demo` | Exported `db_lock(conn)` in `backend/db.py` and serialized DB reads/writes, `log_call_event`, and `reset_demo` handle swaps | `test_p1_concurrent_sqlite_writes_and_event_logging` |
-| **P1-3** | **P1 (High)** | Pre-TTS `enforce_response_gate` lacked direct medication/diagnosis block, PBKDF2 secret-leak check, and Marathi confirmation regexes | Added `_UNSAFE_CLINICAL_ADVICE_RE`, `_SECRET_LEAK_RE`, and Marathi confirmation terms (`बुक झाले`, `कन्फर्म झाले`, `रद्द झाले`) in `agent/concierge.py` | `test_p1_concierge_medical_secret_and_marathi_pre_tts_gate` + Promptfoo cases 10–12 |
-| **P1-4** | **P1 (High)** | `reschedule_appointment` lacked `AND status = 'OPEN'` check and `sqlite3.IntegrityError` handler | Added `rowcount != 1` guard and `except sqlite3.IntegrityError` returning structured `SLOT_TAKEN` + alternatives | `test_p1_pin_bruteforce_lockout_and_reschedule_integrity_guard` |
-| **P1-5** | **P1 (High)** | Frontend dual `1s` polling (`120 req/min`) tripped `RATE_LIMIT_POLL=120` causing `429` console errors & banners under normal browser use | Raised `RATE_LIMIT_POLL` to `360` (`backend/main.py`) and relaxed `BASE_POLL_MS` to `1500ms` (`App.tsx`) | Playwright `failedRequests: []` & `consoleErrors: []` |
-| **P1-6** | **P1 (High)** | `SettingsModal` `useEffect([open, activePhoneHint, onClose])` cleared typed PINs & success status banners whenever `1.5s` poll re-rendered `App.tsx` | Stored `onClose` in a ref (`onCloseRef`) and separated form initialization `[open, activePhoneHint]` from keydown listener | Playwright `PAT-103` PIN reset roundtrip (`9999 -> 4321 -> 9999`) |
-| **P2-1..3** | **P2 (Medium)** | Missing favicon (`404` console error), accessibility DOM warning in Settings verified view, stale `evals/test_agent.py` tool list, mismatched `UsageIngest` keys in `mock_frontend_test.py`, Promptfoo concurrency default | Added inline SVG favicon (`frontend/index.html`), accessible username input (`SettingsModal.tsx`), synced `test_agent.py` & `mock_frontend_test.py` schemas, added `evaluateOptions.maxConcurrency: 1` | Verified across `vite build`, `promptfoo eval`, `mock_frontend_test.py`, and Playwright |
-| **P2-4** | **P2 (Medium)** | Dev-only `esbuild`/`vite` npm audit advisories (0 runtime/prod advisories); `pip-audit` unavailable offline in `.venv` | Documented for scheduled Vite 6/7 upgrade; runtime bundle unaffected (`npm audit --omit=dev` = 0 vulnerabilities) | Audited & documented |
-| **P3-1** | **P3 (Low)** | Full India DPDP Act 2023 / DPDP Rules 2025 compliance & telemetry minimization | Masked registered phone return field to `phone_last4`; documented legal-counsel sign-off gates below | Privacy checklist verified |
+| **AUD-P1-1** | **P1 (High)** | FastAPI `Content-Security-Policy` omitted `https://fonts.googleapis.com` (`style-src`) and `font-src 'self' https://fonts.gstatic.com data:`, blocking `Plus Jakarta Sans` & `Noto Sans Devanagari` on FastAPI production build (`http://127.0.0.1:8000/`) | Added Google Fonts origins cleanly while keeping `script-src 'self'; object-src 'none'; frame-ancestors 'none'` | `test_audit_remediations_csp_sanitized_500_marathi_gate_and_session_pruning` + Playwright `:8000/` check |
+| **AUD-P1-2** | **P1 (High)** | `overview()` in `backend/main.py` called `summarize_ticket_counts(conn)` outside `with db_lock(conn):` on shared `check_same_thread=False` SQLite connection | Moved `summarize_ticket_counts(conn)` cleanly inside `with db_lock(conn):` | Inspected + full `pytest` concurrency checks |
+| **AUD-P1-3** | **P1 (High)** | `TranscriptFeed` in `Caller.tsx` matched later-turn `doctor_cards` events onto the preceding conversation turn (`triggerEventMs[ei] <= nextTs`), rendering **duplicate (6 vs 3)** Doctor Card decks when a new turn requested doctor selection | Tightened attachment window so `triggerEvent` binds solely to the active turn's response (`evMs <= entry.timestampMs + 2500 || idx === entries.length - 1`) | Playwright Black-Box confirmed **strictly 3** clickable Doctor Cards + `Selected` transition |
+| **AUD-P1-4** | **P1 (High)** | Shrinking viewport from Desktop (`1440×900`) to Mobile (`375×812`) caused passive `onScroll` layout height shifts to misclassify wrapped height increase as intentional user scroll-up (`dist=350`) before `ResizeObserver` ran | Added layout-shift vs user-scroll-up detection (`metricsRef`) + `clientHeight === 0` mobile-tab guard + window resize re-pin inside `TranscriptFeed` | Playwright verified bottom pin (`dist <= 24px`) after resize & mobile `"Jump to latest"` |
+| **AUD-P2-1** | **P2 (Medium)** | Missing global sanitized HTTP `500` exception handler in `backend/main.py` | Added `@app.exception_handler(Exception)` returning generic JSON `500` without tracebacks | `test_audit_remediations_csp_sanitized_500_marathi_gate_and_session_pruning` |
+| **AUD-P2-2** | **P2 (Medium)** | Marathi (`caller_language == "mr"`) Pre-TTS gate caught unverified claims & clinical advice but fell back to English wording instead of Marathi | Added localized Marathi phrases across all Pre-TTS safety & verification branches in `agent/concierge.py` | `test_audit_remediations_...` (`डेटाबेस`, `१०८`) |
+| **AUD-P2-3** | **P2 (Medium)** | In-memory `_doctor_sessions` lacked lazy expired-token pruning during login; Doctor Admin `<form>` triggered Chromium password-form username accessibility hint | Added expired session pruning (`len >= 64`) in `backend/services.py`; added hidden `autoComplete="username"` input synced with `#doc-login-select` in `DoctorAdmin.tsx` | Unit test + Playwright `consoleErrors: []` across desktop/mobile |
 
 ---
 
-## 9. Production / Pilot Readiness Assessment
+## 6. Verification & Execution Summary (Post-Final-Edit, `external_tokens_used = 0`)
 
-### Verdict: **READY FOR CONTROLLED DEMO / STAGING PILOT · PRODUCTION-GATED ON 3 PREREQUISITES**
-
-1. **Controlled Staging / Hackathon Demo Verdict — APPROVED:** Zero external token burn during test automation, all **P0** and **P1** security/concurrency/UI defects remediated cleanly with automated regression tests, **27/27 deterministic pytest checks** (including the 500-query stress suite), **12/12 Promptfoo gate checks**, gray-box MCP+SQLite simulation, and desktop/mobile Playwright checks passing with **0 console or network errors**.
-2. **Production Gate Before Serving Real Clinic Patients:**
-   - **Infrastructure & Secrets:** Deploy strictly behind **HTTPS/TLS** (required for mobile Safari/Chrome WebRTC mic access), replace demo `OPERATOR_KEY` (`veridesk-op-demo`) with a strong secret, and upgrade Vite dev toolchain during maintenance.
-   - **Live Audio & LLM Evals (`RUN_LIVE_EVALS=1`):** Execute real Deepgram/Sarvam STT accent tests, interruption latency verification, and Promptfoo live judge rubric evaluation under real audio/traffic before go-live.
-   - **DPDP & Healthcare Legal Sign-Off:** Obtain qualified legal counsel approval for DPDP Data Fiduciary notices, retention/erasure workflows, consent logs, and telemedicine/clinic terms before ingesting real patient PHI/PII.
+| Check | Outcome | External Tokens |
+|---|---|---|
+| **Python Compile (`compileall backend agent evals`)** | **Passed (`exit 0`)** | `0` |
+| **Full Pytest Suite (`.venv\Scripts\python.exe -m pytest -v`)** | **33 Passed, 1 Skipped** (includes 500-query stress suite + all security, concurrency, multilingual, and audit tests; live LLM suite skipped cleanly) | `0` |
+| **Frontend Check & Build (`tsc --noEmit && npm run build`)** | **Passed (`exit 0`, Vite build `dist/index.html`)** | `0` |
+| **Promptfoo Zero-Token Audit (`promptfoo eval`)** | **14 Passed (100%), 0 Failed, 0 Errors** (`11s`) | `0` |
+| **Gray-Box Simulation (`evals/mock_frontend_test.py --pause 0 --reset`)** | **Passed** (`50` events across EN -> Hinglish -> HI -> MR streaming `segment_id` chunks, `primary_slot_count=1`, `alt_slot_count=1`) | `0` |
+| **Black-Box Playwright (`1440×900` Desktop & `375×812` Mobile on `:8000` + `:5173`)** | **Passed (`0` console errors, `0` page errors, `0` failed requests, `0` overflow)** — verified 3-column alignment, 64px collapsed sidebar, ThinkingPill contrast scrim, Doctor Admin Panel login/tabs, 3 clickable Doctor Cards, `.ics` download, Terms/Privacy modal, live language transitions, in-place streaming bubbles, and `ResizeObserver` + `"Jump to latest"` scroll recovery | `0` |
+| **Live External STT / TTS / LLM Judge Runs** | **SKIPPED (Zero-Token Mode)** | `0` |

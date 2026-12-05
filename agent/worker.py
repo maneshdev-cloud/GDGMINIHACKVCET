@@ -21,14 +21,17 @@ from agent.concierge import (
     ClinicConcierge,
     prune_chat_context,
 )
+from agent.fallbacks import ProviderCircuitBreaker
 from agent.providers import (
-    build_llm,
-    build_stt,
-    build_tts,
+    build_llm_chain,
+    build_resilient_stt,
+    build_resilient_tts,
     build_vad_and_turn_handling,
     load_fast_vad,
+    resolve_deepgram_tts_model,
     resolve_effective_providers,
 )
+from backend.nlu import detect_language
 
 load_dotenv()
 
@@ -43,6 +46,7 @@ for _no_proxy_var in ("NO_PROXY", "no_proxy"):
 
 ALLOWED_MCP_TOOLS = [
     "search_business_facts",
+    "list_doctors",
     "check_patient_by_phone",
     "verify_caller",
     "register_patient",
@@ -56,6 +60,7 @@ ALLOWED_MCP_TOOLS = [
 ]
 
 # Approximate per-unit variable prices (USD) for live Cost per Resolved Call observability.
+# Combines STT + LLM (cached prefix aware) + TTS + LiveKit WebRTC media transport.
 RATE_CARD = {
     "deepgram_stt_per_min": 0.0077,
     "deepgram_tts_per_1k_chars": 0.030,
@@ -66,6 +71,7 @@ RATE_CARD = {
     "gemini_out_per_1m": 0.30,
     "sarvam_llm_in_per_1m": 0.20,
     "sarvam_llm_out_per_1m": 0.60,
+    "livekit_webrtc_per_participant_min": 0.0005,  # 2 participants (caller + agent) = $0.001/call-min post free 5k mins
 }
 
 server = AgentServer()
@@ -79,7 +85,7 @@ def prewarm(proc: JobProcess) -> None:
 server.setup_fnc = prewarm
 
 
-def _estimate_cost_usd(
+def _estimate_cost_breakdown(
     speech_provider: str,
     llm_provider: str,
     stt_seconds: float,
@@ -87,7 +93,9 @@ def _estimate_cost_usd(
     in_tok: int,
     cached_tok: int,
     out_tok: int,
-) -> float:
+    call_duration_seconds: float | None = None,
+) -> dict[str, float]:
+    """Return itemized USD cost breakdown across STT, LLM, TTS, and LiveKit WebRTC transport."""
     stt_rate = RATE_CARD["sarvam_stt_per_min"] if speech_provider == "sarvam" else RATE_CARD["deepgram_stt_per_min"]
     tts_rate = RATE_CARD["sarvam_tts_per_1k_chars"] if speech_provider == "sarvam" else RATE_CARD["deepgram_tts_per_1k_chars"]
     stt_cost = (stt_seconds / 60.0) * stt_rate
@@ -104,7 +112,40 @@ def _estimate_cost_usd(
             + (cached_tok / 1_000_000) * RATE_CARD["gemini_cached_per_1m"]
             + (out_tok / 1_000_000) * RATE_CARD["gemini_out_per_1m"]
         )
-    return round(stt_cost + tts_cost + llm_cost, 6)
+
+    transport_seconds = max(float(call_duration_seconds or 0.0), float(stt_seconds or 0.0))
+    # Two participants (caller + agent worker) share the WebRTC room during an active call.
+    livekit_cost = (transport_seconds / 60.0) * 2.0 * RATE_CARD["livekit_webrtc_per_participant_min"]
+    total = stt_cost + tts_cost + llm_cost + livekit_cost
+    return {
+        "stt_cost_usd": round(stt_cost, 6),
+        "tts_cost_usd": round(tts_cost, 6),
+        "llm_cost_usd": round(llm_cost, 6),
+        "livekit_cost_usd": round(livekit_cost, 6),
+        "total_cost_usd": round(total, 6),
+    }
+
+
+def _estimate_cost_usd(
+    speech_provider: str,
+    llm_provider: str,
+    stt_seconds: float,
+    tts_chars: int,
+    in_tok: int,
+    cached_tok: int,
+    out_tok: int,
+    call_duration_seconds: float | None = None,
+) -> float:
+    return _estimate_cost_breakdown(
+        speech_provider=speech_provider,
+        llm_provider=llm_provider,
+        stt_seconds=stt_seconds,
+        tts_chars=tts_chars,
+        in_tok=in_tok,
+        cached_tok=cached_tok,
+        out_tok=out_tok,
+        call_duration_seconds=call_duration_seconds,
+    )["total_cost_usd"]
 
 
 async def _fetch_active_addendum(backend_url: str) -> str:
@@ -144,7 +185,15 @@ async def entrypoint(ctx: JobContext) -> None:
 
     speech_provider, llm_provider = resolve_effective_providers()
     prewarmed_vad = ctx.proc.userdata.get("vad") if hasattr(ctx, "proc") and hasattr(ctx.proc, "userdata") else None
+    breaker = ProviderCircuitBreaker(cooldown_seconds=60.0)
     vad_inst, turn_handling = build_vad_and_turn_handling(speech_provider, prewarmed_vad=prewarmed_vad)
+    stt_inst = build_resilient_stt(
+        breaker,
+        speech_provider=speech_provider,
+        prewarmed_vad=prewarmed_vad if prewarmed_vad is not None else load_fast_vad(),
+    )
+    tts_inst = build_resilient_tts(breaker, speech_provider=speech_provider)
+    primary_llm_name, primary_llm_inst, fallback_llms = build_llm_chain(breaker, llm_provider=llm_provider)
     addendum = await _fetch_active_addendum(backend_url)
 
     mcp_toolset = MCPToolset(
@@ -199,15 +248,100 @@ async def entrypoint(ctx: JobContext) -> None:
         ).encode("utf-8")
         asyncio.create_task(ctx.room.local_participant.publish_data(packet, topic="veridesk.telemetry"))
 
-    agent = ClinicConcierge(tools=[mcp_toolset], prompt_addendum=addendum, on_telemetry=emit_telemetry)
+    async def _create_safe_mode_ticket(reason: str) -> None:
+        await _post_json(
+            f"{backend_url}/api/internal/session/{session_token}/fallback-ticket",
+            {
+                "reason": reason[:200],
+                "intent": "llm_fallback_callback",
+                "source": "LLM_FALLBACK",
+                "summary_points": [
+                    "Automatic Safe-Mode triggered after primary & fallback LLMs failed",
+                    reason[:160],
+                ],
+            },
+        )
+
+    agent = ClinicConcierge(
+        tools=[mcp_toolset],
+        prompt_addendum=addendum,
+        on_telemetry=emit_telemetry,
+        circuit_breaker=breaker,
+        primary_llm_name=primary_llm_name,
+        fallback_llms=fallback_llms,
+        on_safe_mode_fallback=_create_safe_mode_ticket,
+    )
     session = AgentSession(
-        stt=build_stt(speech_provider),
+        stt=stt_inst,
         vad=vad_inst,
-        llm=build_llm(llm_provider),
-        tts=build_tts(speech_provider),
+        llm=primary_llm_inst,
+        tts=tts_inst,
         turn_handling=turn_handling,
         max_tool_steps=5,
     )
+
+    if hasattr(stt_inst, "on"):
+        try:
+            @stt_inst.on("stt_availability_changed")
+            def _on_stt_avail(ev: Any) -> None:
+                prov = getattr(getattr(ev, "stt", None), "provider", "sarvam_stt")
+                key = "sarvam_stt" if "sarvam" in str(prov).lower() else "deepgram_stt"
+                avail = bool(getattr(ev, "available", True))
+                if not avail:
+                    breaker.record_failure(key, error="stt_unavailable", open_immediately=True)
+                    emit_telemetry("provider_fallback", {"tier": "stt", "from": key, "to": "deepgram_stt"}, agent.turn_id)
+                else:
+                    breaker.record_success(key)
+        except Exception:
+            pass
+
+    if hasattr(tts_inst, "on"):
+        try:
+            @tts_inst.on("tts_availability_changed")
+            def _on_tts_avail(ev: Any) -> None:
+                prov = getattr(getattr(ev, "tts", None), "provider", "sarvam_tts")
+                key = "sarvam_tts" if "sarvam" in str(prov).lower() else "deepgram_tts"
+                avail = bool(getattr(ev, "available", True))
+                if not avail:
+                    breaker.record_failure(key, error="tts_unavailable", open_immediately=True)
+                    emit_telemetry("provider_fallback", {"tier": "tts", "from": key, "to": "deepgram_tts"}, agent.turn_id)
+                else:
+                    breaker.record_success(key)
+        except Exception:
+            pass
+
+    seen_ui_inputs: set[str] = set()
+
+    @ctx.room.on("data_received")
+    def _on_room_data(packet: Any) -> None:
+        topic = getattr(packet, "topic", None)
+        if topic not in ("veridesk.user_input", "veridesk.control"):
+            return
+        try:
+            data = json.loads(bytes(getattr(packet, "data", b"")).decode("utf-8"))
+        except Exception:
+            return
+        if data.get("type") == "call_hold":
+            held = bool(data.get("on_hold"))
+            agent.set_hold(held)
+            try:
+                if hasattr(session, "output") and hasattr(session.output, "set_audio_enabled"):
+                    session.output.set_audio_enabled(not held)
+            except Exception:
+                pass
+            emit_telemetry("call_hold", {"on_hold": held}, agent.turn_id)
+            return
+        if topic != "veridesk.user_input":
+            return
+        txt = str(data.get("text") or "").strip()
+        sel_id = str(data.get("selection_id") or txt)
+        if not txt or sel_id in seen_ui_inputs:
+            return
+        seen_ui_inputs.add(sel_id)
+        agent.note_caller_activity()
+        emit_telemetry("transcript", {"role": "user", "text": txt}, agent.turn_id)
+        if hasattr(session, "generate_reply"):
+            asyncio.create_task(session.generate_reply(user_input=txt))
 
     @session.on("metrics_collected")
     def _on_metrics_collected(ev: Any) -> None:
@@ -270,13 +404,82 @@ async def entrypoint(ctx: JobContext) -> None:
                 agent.turn_id,
             )
 
+    active_stt_seg_id: str | None = None
+    last_final_stt_seg_id: str | None = None
+
+    @session.on("user_input_transcribed")
+    def _on_user_transcribed(ev: Any) -> None:
+        nonlocal active_stt_seg_id, last_final_stt_seg_id
+        text = str(getattr(ev, "transcript", "") or "").strip()
+        if not text:
+            return
+        is_final = bool(getattr(ev, "is_final", False))
+        item_id = getattr(ev, "item_id", None)
+        if item_id:
+            seg_id = str(item_id)
+        else:
+            if not active_stt_seg_id:
+                active_stt_seg_id = f"stt-{agent.turn_id}-{int(time.time() * 1000)}"
+            seg_id = active_stt_seg_id
+
+        stt_lang = getattr(ev, "language", None)
+        detected_lang = detect_language(text, stt_lang=str(stt_lang) if stt_lang else None)
+        prev_lang = agent.caller_language
+        agent.caller_language = detected_lang
+        if detected_lang != prev_lang:
+            emit_telemetry("language_detected", {"language": detected_lang, "source": "stt"}, agent.turn_id)
+            if speech_provider == "deepgram" and hasattr(tts_inst, "update_options"):
+                target_model = resolve_deepgram_tts_model(detected_lang)
+                if target_model != resolve_deepgram_tts_model(prev_lang):
+                    try:
+                        tts_inst.update_options(model=target_model)
+                    except Exception:
+                        pass
+
+        emit_telemetry(
+            "transcript",
+            {
+                "role": "user",
+                "text": text,
+                "language": detected_lang,
+                "segment_id": seg_id,
+                "final": is_final,
+            },
+            agent.turn_id,
+        )
+        if is_final:
+            last_final_stt_seg_id = seg_id
+            active_stt_seg_id = None
+
     @session.on("conversation_item_added")
     def _on_item(ev: Any) -> None:
+        nonlocal last_final_stt_seg_id
         item = getattr(ev, "item", None)
         if item is not None and hasattr(item, "role") and hasattr(item, "text_content"):
             text = item.text_content or ""
             if text and item.role in ("user", "assistant"):
-                emit_telemetry("transcript", {"role": item.role, "text": text}, agent.turn_id)
+                seg_id = getattr(item, "id", None)
+                if item.role == "user":
+                    item_lang = detect_language(text)
+                    if item_lang != agent.caller_language:
+                        agent.caller_language = item_lang
+                        emit_telemetry("language_detected", {"language": item_lang, "source": "nlu"}, agent.turn_id)
+                    seg_id = str(seg_id or last_final_stt_seg_id or f"usr-{agent.turn_id}-{int(time.time() * 1000)}")
+                    last_final_stt_seg_id = None
+                else:
+                    item_lang = detect_language(text) if any("\u0900" <= ch <= "\u097f" for ch in text) else agent.caller_language
+                    seg_id = str(seg_id or f"ast-{agent.turn_id}-{int(time.time() * 1000)}")
+                emit_telemetry(
+                    "transcript",
+                    {
+                        "role": item.role,
+                        "text": text,
+                        "language": item_lang,
+                        "segment_id": seg_id,
+                        "final": True,
+                    },
+                    agent.turn_id,
+                )
             if item.role == "assistant" and len(agent.chat_ctx.items) > 10:
                 # Prune persisted agent context right after assistant turn so next preemptive_generation matches cleanly.
                 asyncio.create_task(
@@ -332,7 +535,7 @@ async def entrypoint(ctx: JobContext) -> None:
         sorted_lat = sorted(latencies_ms)
         p50 = round(sorted_lat[len(sorted_lat) // 2], 1) if sorted_lat else None
         p95 = round(sorted_lat[min(len(sorted_lat) - 1, int(0.95 * (len(sorted_lat) - 1)))], 1) if sorted_lat else None
-        cost = _estimate_cost_usd(
+        breakdown = _estimate_cost_breakdown(
             speech_provider,
             llm_provider,
             usage_totals["stt_seconds"],
@@ -341,7 +544,9 @@ async def entrypoint(ctx: JobContext) -> None:
             usage_totals["llm_cached_tokens"],
             usage_totals["llm_output_tokens"],
         )
+        cost = breakdown["total_cost_usd"]
         resolved = 1 if agent.workflow_state.get("phase") in ("DB_VERIFIED", "HANDED_OFF") or len(latencies_ms) > 0 else 0
+        emit_telemetry("cost_breakdown", breakdown, agent.turn_id)
         await _post_json(
             f"{backend_url}/api/internal/session/{session_token}/usage",
             {
@@ -405,33 +610,41 @@ async def entrypoint(ctx: JobContext) -> None:
                     if is_hi
                     else "I'm sorry, the clinic system is not responding right now. Please try again in a moment or contact our reception desk directly."
                 )
-                try:
-                    session.say(honest_line, add_to_chat_ctx=False, allow_interruptions=True)
-                except Exception:
-                    pass
+                if not agent.on_hold:
+                    try:
+                        session.say(honest_line, add_to_chat_ctx=False, allow_interruptions=True)
+                    except Exception:
+                        pass
 
     async def _idle_silence_watcher() -> None:
         """Gently nudge silent callers after 15s and gracefully close on second 15s inactivity to save quota."""
         while not watcher_closed:
             await asyncio.sleep(0.5)
-            if watcher_closed or user_is_speaking or agent.agent_is_speaking or agent.last_tool_started_at is not None:
+            if watcher_closed:
+                continue
+            if agent.on_hold:
+                agent.last_caller_activity_at = time.monotonic()
+                continue
+            if user_is_speaking or agent.agent_is_speaking or agent.last_tool_started_at is not None:
                 continue
             elapsed = time.monotonic() - agent.last_caller_activity_at
             if agent.idle_nudge_stage == 0 and elapsed >= IDLE_NUDGE_FIRST_SECONDS:
                 agent.idle_nudge_stage = 1
                 agent.last_caller_activity_at = time.monotonic()
                 emit_telemetry("idle_nudge", {"stage": 1, "elapsed_s": round(elapsed, 1)}, agent.turn_id)
-                try:
-                    session.say(agent.idle_nudge_phrase(), add_to_chat_ctx=False, allow_interruptions=True)
-                except Exception:
-                    pass
+                if not agent.on_hold:
+                    try:
+                        session.say(agent.idle_nudge_phrase(), add_to_chat_ctx=False, allow_interruptions=True)
+                    except Exception:
+                        pass
             elif agent.idle_nudge_stage == 1 and elapsed >= IDLE_NUDGE_SECOND_SECONDS:
                 agent.idle_nudge_stage = 2
                 emit_telemetry("idle_disconnect", {"stage": 2, "reason": "caller_idle_timeout"}, agent.turn_id)
-                try:
-                    session.say(agent.idle_disconnect_phrase(), add_to_chat_ctx=False, allow_interruptions=True)
-                except Exception:
-                    pass
+                if not agent.on_hold:
+                    try:
+                        session.say(agent.idle_disconnect_phrase(), add_to_chat_ctx=False, allow_interruptions=True)
+                    except Exception:
+                        pass
                 await asyncio.sleep(3.5)
                 if agent.idle_nudge_stage == 2 and not watcher_closed:
                     try:

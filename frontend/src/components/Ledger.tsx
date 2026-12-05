@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, AlertCircle, Calendar, CalendarPlus, Check, CheckCircle2, Clock, Copy, ShieldAlert } from "lucide-react";
-import type { AppointmentItem, CallEventItem } from "../App.tsx";
+import { Activity, AlertCircle, Calendar, CalendarPlus, Check, CheckCircle2, Clock, Copy, ShieldAlert, Stethoscope } from "lucide-react";
+import type { AppointmentItem, CallEventItem, DoctorProfileItem } from "../App.tsx";
 import { cn } from "../lib/utils.ts";
-import { Loader } from "./ui/loader.tsx";
 
 export type MobileCallPane = "conversation" | "proof" | "appointments";
 
@@ -105,6 +104,7 @@ interface LedgerProps {
   pendingHandoffCount: number;
   events: CallEventItem[];
   appointments: AppointmentItem[];
+  doctors?: DoctorProfileItem[];
   mobileTab?: MobileCallPane;
 }
 
@@ -162,16 +162,23 @@ export function deriveCurrentStatus(
   const maxTurnId = events.reduce((max, ev) => (ev.turn_id > max ? ev.turn_id : max), -1);
   const turnEvents = maxTurnId >= 0 ? events.filter((ev) => ev.turn_id === maxTurnId) : [];
 
-  const verifiedReceipt = turnEvents.find((ev) => {
+  let verifiedReceipt: CallEventItem | null = null;
+  for (let i = turnEvents.length - 1; i >= 0; i--) {
+    const ev = turnEvents[i];
     if (ev.event_type === "tool_result") {
       const out = (ev.payload?.output ?? {}) as Record<string, unknown>;
-      return (
+      if (
         out.db_verified === true &&
         (out.operation === "book" || out.operation === "reschedule" || out.operation === "cancel" || out.committed === true)
-      );
+      ) {
+        verifiedReceipt = ev;
+        break;
+      }
+    } else if ((ev.event_type === "db_verified" || ev.event_type === "reconciled") && ev.payload?.db_verified === true) {
+      verifiedReceipt = ev;
+      break;
     }
-    return (ev.event_type === "db_verified" || ev.event_type === "reconciled") && ev.payload?.db_verified === true;
-  });
+  }
 
   if (verifiedReceipt && agentVoiceState !== "listening") {
     const out = (
@@ -179,18 +186,20 @@ export function deriveCurrentStatus(
     ) as Record<string, unknown>;
     const bookingRef = out?.booking_id ? ` (${String(out.booking_id)})` : "";
     const op = String(out?.operation ?? "");
-    const msg =
-      op === "cancel"
-        ? `Cancellation saved in clinic records${bookingRef}.`
-        : op === "reschedule"
-          ? `Updated appointment confirmed${bookingRef}.`
-          : `Appointment confirmed in clinic records${bookingRef}.`;
+    const tool = String(verifiedReceipt.payload?.tool ?? "");
+    const isCancel = op === "cancel" || tool === "cancel_appointment";
+    const isReschedule = op === "reschedule" || tool === "reschedule_appointment";
+    const msg = isCancel
+      ? `Cancellation saved in clinic records${bookingRef}.`
+      : isReschedule
+        ? `Updated appointment confirmed${bookingRef}.`
+        : `Appointment confirmed in clinic records${bookingRef}.`;
     return {
-      title: "Booking verified",
+      title: isCancel ? "Appointment cancelled" : isReschedule ? "Appointment rescheduled" : "Booking verified",
       subtitle: msg,
-      badgeText: "DB Verified",
-      toneClass: "green",
-      orbColor: "#10b981",
+      badgeText: isCancel ? "Cancelled" : isReschedule ? "Rescheduled" : "DB Verified",
+      toneClass: isCancel ? "amber" : "green",
+      orbColor: isCancel ? "#f59e0b" : "#10b981",
       orbShape: "sphere",
       speed: 0.9,
       isLivePulse: false,
@@ -270,7 +279,7 @@ export function deriveCurrentStatus(
   }
 
   if (agentVoiceState === "thinking") {
-    const toolName = String(latestToolEv?.payload?.tool ?? "");
+    const toolName = String(latestStateChange?.payload?.tool ?? latestToolEv?.payload?.tool ?? "");
     if (toolName === "list_available_slots") {
       return {
         title: "Searching available slots…",
@@ -493,21 +502,27 @@ export function buildActionResults(events: CallEventItem[]): ActionRow[] {
       }
 
       if (tool === "book_appointment" || tool === "reschedule_appointment" || tool === "cancel_appointment") {
-        const actionWord =
-          tool === "cancel_appointment" ? "Cancelled" : tool === "reschedule_appointment" ? "Rescheduled" : "Booked";
+        const actionTitle =
+          tool === "cancel_appointment"
+            ? "Appointment Cancelled"
+            : tool === "reschedule_appointment"
+              ? "Appointment Rescheduled"
+              : "Booking Verified";
+        const actionStatusNote =
+          tool === "cancel_appointment" ? "Cancelled" : tool === "reschedule_appointment" ? "Rescheduled" : "Verified";
         const bookingId = out.booking_id ? String(out.booking_id) : "";
 
         if (out.db_verified === true) {
           rows.push({
             key: `act-${ev.id}-${ev.turn_id}`,
-            title: `${actionWord}${bookingId ? ` · ${bookingId}` : ""}`,
+            title: `${actionTitle}${bookingId ? ` (${bookingId})` : ""}`,
             detail:
               out.doctor_name && out.date_label && out.time_label
                 ? `${String(out.doctor_name)} — ${String(out.date_label)} at ${String(out.time_label)}`
                 : String(out.message ?? "Saved in clinic records."),
-            statusNote: "Saved",
+            statusNote: actionStatusNote,
             timeLabel,
-            kind: "completed",
+            kind: tool === "cancel_appointment" ? "alert" : "completed",
           });
         } else if (out.error === "SLOT_TAKEN") {
           const alts = Array.isArray(out.alternatives) ? out.alternatives.length : 0;
@@ -549,10 +564,17 @@ export function buildActionResults(events: CallEventItem[]): ActionRow[] {
       if (tool === "get_operation_status") {
         const bookingId = out.booking_id ? String(out.booking_id) : "";
         if (out.db_verified === true && out.committed === true) {
+          const opRaw = String(out.operation ?? "book");
+          const reconTitle =
+            opRaw === "cancel"
+              ? "Appointment Cancelled"
+              : opRaw === "reschedule"
+                ? "Appointment Rescheduled"
+                : "Booking Verified";
           rows.push({
             key: `act-${ev.id}-${ev.turn_id}`,
-            title: `Reconciled · ${String(out.operation ?? "booking")}${bookingId ? ` (${bookingId})` : ""}`,
-            detail: "Confirmed committed in SQLite with zero duplicates.",
+            title: `${reconTitle}${bookingId ? ` (${bookingId})` : ""}`,
+            detail: "Reconciled cleanly with SQLite database (zero duplicates).",
             statusNote: "Verified",
             timeLabel,
             kind: "completed",
@@ -576,12 +598,12 @@ export function buildActionResults(events: CallEventItem[]): ActionRow[] {
         rows.push({
           key: `act-${ev.id}-${ev.turn_id}`,
           title: isWaitlist
-            ? `Priority waitlist logged (${String(out.ticket_id ?? "Callback")})`
+            ? `Callback Ticket Logged (${String(out.ticket_id ?? "Waitlist")})`
             : isCallback
-              ? "Callback ticket created"
-              : "Desk handoff requested",
+              ? `Callback Ticket Logged${out.ticket_id ? ` (${String(out.ticket_id)})` : ""}`
+              : `Callback Ticket Logged${out.ticket_id ? ` (${String(out.ticket_id)})` : ""}`,
           detail: String(out.message ?? "A clinic coordinator will follow up with call summary."),
-          statusNote: isWaitlist ? "Waitlist" : isCallback ? "Callback" : "Queued",
+          statusNote: isWaitlist ? "Waitlist" : isCallback ? "Callback" : "Pending",
           timeLabel,
           kind: isWaitlist ? "completed" : "pending",
           isLive: !isCallback,
@@ -598,15 +620,21 @@ export function buildActionResults(events: CallEventItem[]): ActionRow[] {
       !coveredDbTurns.has(`${ev.turn_id}-cancel_appointment`) &&
       !coveredDbTurns.has(`${ev.turn_id}-get_operation_status`)
     ) {
-      const op = String(p.operation ?? "update");
+      const op = String(p.operation ?? "book");
       const bookingId = p.booking_id ? String(p.booking_id) : "";
+      const evTitle =
+        op === "cancel"
+          ? "Appointment Cancelled"
+          : op === "reschedule"
+            ? "Appointment Rescheduled"
+            : "Booking Verified";
       rows.push({
         key: `db-${ev.id}-${ev.turn_id}`,
-        title: `DB Verified · ${op}${bookingId ? ` (${bookingId})` : ""}`,
+        title: `${evTitle}${bookingId ? ` (${bookingId})` : ""}`,
         detail: String(p.doctor_name ?? "Confirmed in clinic records."),
-        statusNote: "Verified",
+        statusNote: op === "cancel" ? "Cancelled" : op === "reschedule" ? "Rescheduled" : "Verified",
         timeLabel,
-        kind: "completed",
+        kind: op === "cancel" ? "alert" : "completed",
       });
     } else if (ev.event_type === "verification_gate" && p.allowed === false) {
       rows.push({
@@ -626,6 +654,35 @@ export function buildActionResults(events: CallEventItem[]): ActionRow[] {
         timeLabel,
         kind: "alert",
         isLive: ev.event_type === "llm_timeout",
+      });
+    } else if (ev.event_type === "provider_fallback") {
+      const tier = String(p.tier ?? "provider").toUpperCase();
+      const target = String(p.to ?? "fallback");
+      rows.push({
+        key: `fb-${ev.id}-${ev.turn_id}`,
+        title: `${tier} switched cleanly to ${target}`,
+        detail: String(p.reason ?? "Automatic circuit-breaker failover kept the call uninterrupted."),
+        statusNote: "Failover",
+        timeLabel,
+        kind: "info",
+      });
+    } else if (ev.event_type === "llm_safe_mode") {
+      rows.push({
+        key: `safe-${ev.id}-${ev.turn_id}`,
+        title: "Safe-Mode priority callback logged",
+        detail: "All LLM providers busy — deterministic fallback inserted a desk callback ticket.",
+        statusNote: "Safe-Mode",
+        timeLabel,
+        kind: "alert",
+      });
+    } else if (ev.event_type === "doctor_selected") {
+      rows.push({
+        key: `docsel-${ev.id}-${ev.turn_id}`,
+        title: `Selected ${String(p.doctor_name ?? p.doctor_id ?? "Doctor")}`,
+        detail: "Caller preference passed to voice concierge via interactive card.",
+        statusNote: "Selected",
+        timeLabel,
+        kind: "completed",
       });
     }
   }
@@ -666,6 +723,7 @@ export function Ledger({
   pendingHandoffCount,
   events,
   appointments,
+  doctors = [],
   mobileTab = "conversation",
 }: LedgerProps) {
   const seenReceiptsRef = useRef<Set<string>>(new Set());
@@ -785,36 +843,89 @@ export function Ledger({
           </span>
         </div>
 
-        <div className={`status-hero-row ${currentStatus.toneClass}`} aria-live="polite">
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 14, fontWeight: 700, color: "var(--ink-primary)", letterSpacing: "-0.01em" }}>
-              {currentStatus.title}
-            </div>
-            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3, lineHeight: 1.45 }}>
-              {currentStatus.subtitle}
-            </div>
-          </div>
+        {(() => {
+          const idMatch = /\((APT-[A-Z0-9]+)\)/i.exec(currentStatus.subtitle);
+          const cleanSub = currentStatus.subtitle.replace(/\s*\((APT-[A-Z0-9]+)\)\.?/i, "").trim();
+          const compactDetail = idMatch ? `${idMatch[1]}${cleanSub ? ` · ${cleanSub}` : ""}` : currentStatus.subtitle;
+          return (
+            <div
+              className={`status-hero-row ${currentStatus.toneClass}`}
+              aria-live="polite"
+              title={`${currentStatus.title} · ${currentStatus.subtitle}`}
+              style={{
+                margin: "6px 14px 4px",
+                padding: "8px 12px",
+                borderRadius: 9,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                minWidth: 0,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  minWidth: 0,
+                  flex: "1 1 0",
+                  overflow: "hidden",
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    lineHeight: 1.35,
+                    color: "var(--ink-primary)",
+                    letterSpacing: "-0.01em",
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
+                  }}
+                >
+                  {currentStatus.title}
+                </span>
+                <span aria-hidden="true" style={{ fontSize: 12, color: "var(--ink-muted)", flexShrink: 0 }}>
+                  ·
+                </span>
+                <span
+                  style={{
+                    fontSize: 12,
+                    lineHeight: 1.35,
+                    color: "var(--ink-secondary)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    minWidth: 0,
+                  }}
+                >
+                  {compactDetail}
+                </span>
+              </div>
 
-          <div style={{ flexShrink: 0, paddingTop: 2 }}>
-            {currentStatus.isLivePulse ? (
               <span
-                className={`vd-pulse-dot ${
-                  currentStatus.toneClass === "amber" ? "amber" : currentStatus.toneClass === "blue" ? "blue" : "green"
-                }`}
+                className={
+                  currentStatus.isLivePulse
+                    ? `vd-pulse-dot ${
+                        currentStatus.toneClass === "amber" ? "amber" : currentStatus.toneClass === "blue" ? "blue" : "green"
+                      }`
+                    : undefined
+                }
+                style={{
+                  width: 10,
+                  height: 10,
+                  borderRadius: 9999,
+                  flexShrink: 0,
+                  display: "inline-block",
+                  background: currentStatus.isLivePulse ? undefined : currentStatus.orbColor,
+                  boxShadow: currentStatus.toneClass ? `0 0 8px ${currentStatus.orbColor}88` : undefined,
+                }}
                 aria-hidden="true"
               />
-            ) : (
-              <Loader
-                size="sm"
-                shape={currentStatus.orbShape}
-                color={currentStatus.orbColor}
-                speed={currentStatus.speed}
-                width={18}
-                height={18}
-              />
-            )}
-          </div>
-        </div>
+            </div>
+          );
+        })()}
 
         <div className="timeline-scroll" role="log" aria-live="polite" aria-label="Actions and results feed">
           {actionRows.length === 0 ? (
@@ -923,32 +1034,69 @@ export function Ledger({
               const isCancelled = apt.status === "CANCELLED";
               const isRescheduled = apt.status === "RESCHEDULED" || (!isCancelled && rescheduledIds.has(apt.id));
               const passState = isCancelled ? "cancelled" : isRescheduled ? "rescheduled" : "confirmed";
-              const statusLabel = isCancelled ? "Cancelled" : isRescheduled ? "Rescheduled" : "Confirmed";
-              const statusColor = isCancelled ? "#f87171" : isRescheduled ? "#38bdf8" : "#34d399";
+              const statusLabel = isCancelled ? "CANCELLED" : isRescheduled ? "Rescheduled" : "Confirmed";
+              const statusColor = isCancelled ? "#fca5a5" : isRescheduled ? "#38bdf8" : "#34d399";
               const wasUpdatedNow = touchedIds.has(apt.id);
               const activePulse = pulseMap.get(apt.id);
 
               return (
                 <div
                   key={apt.id}
+                  data-apt-id={apt.id}
+                  data-apt-status={apt.status}
                   className={`apt-pass ${passState} ${
                     activePulse === "emerald" ? "apt-pulse-emerald" : activePulse === "amber" ? "apt-pulse-amber" : ""
                   }`}
                   style={{
-                    borderColor: wasUpdatedNow ? "rgba(45, 212, 191, 0.45)" : undefined,
+                    borderColor: isCancelled
+                      ? "rgba(248, 113, 113, 0.35)"
+                      : wasUpdatedNow
+                        ? "rgba(45, 212, 191, 0.45)"
+                        : undefined,
+                    opacity: isCancelled ? 0.72 : undefined,
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <strong style={{ fontSize: 13.5, color: "var(--ink-primary)", letterSpacing: "-0.01em" }}>
+                    <strong
+                      style={{
+                        fontSize: 13.5,
+                        color: isCancelled ? "var(--ink-secondary)" : "var(--ink-primary)",
+                        letterSpacing: "-0.01em",
+                        textDecoration: isCancelled ? "line-through" : undefined,
+                      }}
+                    >
                       {apt.doctor_name}
                     </strong>
-                    <span className="apt-status-inline" style={{ color: statusColor }}>
+                    <span
+                      className="apt-status-inline"
+                      style={{
+                        color: statusColor,
+                        ...(isCancelled
+                          ? {
+                              padding: "2px 8px",
+                              borderRadius: 999,
+                              background: "rgba(239, 68, 68, 0.14)",
+                              border: "1px solid rgba(248, 113, 113, 0.42)",
+                              fontSize: 10.5,
+                              fontWeight: 700,
+                              letterSpacing: "0.03em",
+                            }
+                          : {}),
+                      }}
+                    >
                       <span className="apt-status-dot" aria-hidden="true" />
                       {statusLabel}
                     </span>
                   </div>
 
-                  <div className="tabular" style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                  <div
+                    className="tabular"
+                    style={{
+                      fontSize: 12.5,
+                      color: isCancelled ? "var(--ink-muted)" : "var(--ink-secondary)",
+                      textDecoration: isCancelled ? "line-through" : undefined,
+                    }}
+                  >
                     {apt.date_label} · {apt.time_label}
                     {apt.service_type ? ` · ${apt.service_type}` : ""}
                   </div>
@@ -1001,6 +1149,93 @@ export function Ledger({
           )}
         </div>
       </section>
+
+      {/* Compact Our Doctors Credentials Module */}
+      {doctors.length > 0 && (
+        <section
+          className={cn(
+            "surface-module our-doctors-module",
+            mobileTab !== "appointments" && "mobile-hidden-pane",
+          )}
+          aria-labelledby="our-doctors-heading"
+        >
+          <div className="zone-header" style={{ padding: "11px 18px 9px" }}>
+            <h2 id="our-doctors-heading" className="zone-title" style={{ fontSize: 13.5 }}>
+              <Stethoscope size={14} color="#2dd4bf" aria-hidden="true" /> Our Doctors
+            </h2>
+            <span className="mono" style={{ fontSize: 11, color: "var(--verdigris-400)" }}>
+              {doctors.length} Active
+            </span>
+          </div>
+
+          <div className="our-doctors-list">
+            {doctors.slice(0, 3).map((doc) => {
+              const isSpecialist =
+                (doc.role_type || doc.specialty || "").toLowerCase().includes("specialist");
+              const roleBadge = isSpecialist ? "Specialist" : "MD General";
+              const validYear = (doc.license_valid_until || "2029-12-31").slice(0, 4);
+              const qual = doc.qualification || doc.specialty;
+
+              return (
+                <div key={doc.id} className="our-doctor-row">
+                  <div className="our-doctor-top">
+                    <div className="our-doctor-name-group">
+                      <span className="our-doctor-name">{doc.name}</span>
+                      <span className={`doc-role-badge ${isSpecialist ? "specialist" : ""}`}>
+                        {roleBadge}
+                      </span>
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {typeof doc.available_slot_count === "number" && (
+                        <span
+                          className="mono"
+                          data-testid={`our-doctor-slots-${doc.id}`}
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            padding: "1px 7px",
+                            borderRadius: 999,
+                            background:
+                              doc.available_slot_count > 0 ? "rgba(16, 185, 129, 0.14)" : "rgba(245, 158, 11, 0.14)",
+                            border: `1px solid ${
+                              doc.available_slot_count > 0 ? "rgba(52, 211, 153, 0.36)" : "rgba(251, 191, 36, 0.38)"
+                            }`,
+                            color: doc.available_slot_count > 0 ? "#6ee7b7" : "#fde68a",
+                          }}
+                        >
+                          {doc.available_slot_count} open
+                        </span>
+                      )}
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                        ₹{doc.fee_inr} · {validYear}
+                      </span>
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 11.5,
+                      color: "var(--ink-muted)",
+                    }}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {qual}
+                    </span>
+                    {doc.license_number && (
+                      <span className="mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                        {doc.license_number}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

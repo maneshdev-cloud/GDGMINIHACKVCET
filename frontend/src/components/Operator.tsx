@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Headphones, Lock, RotateCcw, Sparkles, Undo2, Unlock, Wrench } from "lucide-react";
+import { Check, Headphones, Lock, RotateCcw, ShieldCheck, Sparkles, Undo2, Unlock, Wrench } from "lucide-react";
 import type { CallEventItem, OverviewResponse } from "../App.tsx";
 import { Loader } from "./ui/loader.tsx";
 
@@ -177,7 +177,7 @@ export function Operator({
     }
   };
 
-  const handleProposal = async (id: string, action: "approve" | "rollback") => {
+  const handleProposal = async (id: string, action: "validate" | "approve" | "rollback") => {
     if (!unlocked) return;
     setBusy(true);
     try {
@@ -428,7 +428,7 @@ export function Operator({
                   </strong>
                   <span
                     className={`pill ${
-                      t.status === "ACCEPTED" ? "green" : t.status === "PENDING" ? "amber" : "blue"
+                      t.status === "RESOLVED" || t.status === "ACCEPTED" ? "green" : "amber"
                     }`}
                   >
                     {t.status}
@@ -496,7 +496,33 @@ export function Operator({
                     Topic: <code>{p.target_id}</code> · Eval Score:{" "}
                     <strong className="mono">{(p.baseline_score * 100).toFixed(0)}%</strong> →{" "}
                     <strong className="mono" style={{ color: "var(--mint-300)" }}>{(p.candidate_score * 100).toFixed(0)}%</strong>
+                    {p.validation && (
+                      <span
+                        className={`pill ${p.validation.valid ? "green" : "red"}`}
+                        style={{ marginLeft: 8, fontSize: 10.5 }}
+                      >
+                        {p.validation.valid ? `Validated (${p.validation.checks.length} checks)` : "Validation failed"}
+                      </span>
+                    )}
                   </div>
+                  {Boolean(p.generated_test?.scenario) && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        padding: "6px 9px",
+                        borderRadius: 6,
+                        background: "rgba(15, 23, 42, 0.55)",
+                        border: "1px solid var(--line-subtle)",
+                        fontSize: 11.5,
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      <strong style={{ color: "var(--ink-secondary)" }}>
+                        Regression Test ({String(p.generated_test.id ?? "REG")}):
+                      </strong>{" "}
+                      {String(p.generated_test.scenario)}
+                    </div>
+                  )}
                   <pre
                     style={{
                       margin: "8px 0",
@@ -510,16 +536,26 @@ export function Operator({
                   >
                     + {p.proposed_diff.after}
                   </pre>
-                  <div style={{ display: "flex", gap: 8 }}>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     {p.status === "DRAFT" && (
-                      <button
-                        type="button"
-                        className="btn success"
-                        disabled={busy || !unlocked}
-                        onClick={() => handleProposal(p.id, "approve")}
-                      >
-                        <Check size={13} aria-hidden="true" /> Approve &amp; Apply
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          disabled={busy || !unlocked}
+                          onClick={() => handleProposal(p.id, "validate")}
+                        >
+                          <ShieldCheck size={13} aria-hidden="true" /> Validate Draft
+                        </button>
+                        <button
+                          type="button"
+                          className="btn success"
+                          disabled={busy || !unlocked || p.validation?.valid === false}
+                          onClick={() => handleProposal(p.id, "approve")}
+                        >
+                          <Check size={13} aria-hidden="true" /> Approve &amp; Apply
+                        </button>
+                      </>
                     )}
                     {p.status === "APPROVED" && (
                       <button

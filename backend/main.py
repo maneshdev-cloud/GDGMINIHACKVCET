@@ -13,7 +13,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -27,8 +27,14 @@ from pydantic import BaseModel, Field
 from starlette.routing import Route
 
 from agent.providers import get_provider_status
-from backend.analyzer import approve_proposal, generate_improvement_proposals, rollback_proposal
-from backend.db import db_lock, immediate_tx, init_db, log_call_event, now_ist_iso
+from backend.analyzer import (
+    approve_proposal,
+    generate_improvement_proposals,
+    rollback_proposal,
+    summarize_ticket_counts,
+    validate_proposal,
+)
+from backend.db import db_lock, immediate_tx, init_db, log_call_event, now_ist_iso, reset_db_in_place
 from backend.services import ChaosState, ClinicService
 
 load_dotenv()
@@ -87,6 +93,12 @@ def register_patient(
         phone=phone,
         pin=pin,
     )
+
+
+@mcp.tool()
+def list_doctors() -> dict[str, Any]:
+    """List the clinic's doctors with role_type (General Physician MD vs Specialist), qualifications, fees, and open slot counts."""
+    return {"doctors": clinic.list_public_doctors()}
 
 
 @mcp.tool()
@@ -243,10 +255,11 @@ async def lifespan(_app: FastAPI):
 
 MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MB hard payload cap
 RATE_WINDOW_SEC = 60.0
+RATE_LIMIT_DOCTOR_LOGIN = 5
 RATE_LIMIT_STRICT = 20
 RATE_LIMIT_STANDARD = 60
 _INTERNAL_PREFIX = "/api/internal/"
-_POLL_PREFIXES = ("/api/overview", "/api/session/")
+_POLL_PREFIXES = ("/api/overview", "/api/session/", "/api/doctors/public")
 RATE_LIMIT_INTERNAL = 240
 RATE_LIMIT_POLL = 360
 _STRICT_PREFIXES = (
@@ -258,6 +271,7 @@ _STRICT_PREFIXES = (
     "/api/handoff",
     "/api/improvements",
     "/api/demo",
+    "/api/admin/doctor/login",
 )
 
 _rate_lock = threading.Lock()
@@ -308,7 +322,9 @@ class TrafficGuardMiddleware:
         path = scope.get("path", "")
         method = scope.get("method", "GET")
         if _rate_limiting_enabled():
-            if path.startswith(_INTERNAL_PREFIX):
+            if path.startswith("/api/admin/doctor/login"):
+                bucket, limit = "doctor_login", RATE_LIMIT_DOCTOR_LOGIN
+            elif path.startswith(_INTERNAL_PREFIX):
                 bucket, limit = "internal", RATE_LIMIT_INTERNAL
             elif path.startswith(_STRICT_PREFIXES):
                 bucket, limit = "strict", RATE_LIMIT_STRICT
@@ -377,8 +393,8 @@ app.add_middleware(TrafficGuardMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins(),
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Operator-Key"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Operator-Key", "X-Call-Secret", "X-Doctor-Token"],
 )
 
 
@@ -392,13 +408,23 @@ async def add_security_headers(request: Request, call_next: Any) -> Any:
         "Content-Security-Policy",
         "default-src 'self'; "
         "connect-src 'self' ws: wss: https://*.livekit.cloud https://*.livekit.io; "
-        "style-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com data:; "
         "script-src 'self'; "
         "img-src 'self' data:; "
         "object-src 'none'; "
         "frame-ancestors 'none'",
     )
     return response
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request: Request, _exc: Exception) -> JSONResponse:
+    """Return sanitized JSON 500 without leaking tracebacks or internal state."""
+    return JSONResponse(
+        {"detail": "An unexpected clinic server error occurred. Please try again."},
+        status_code=500,
+    )
 
 
 # Register both /mcp and /mcp/ directly to avoid Starlette Mount 307 redirects
@@ -443,6 +469,60 @@ class UsageIngest(BaseModel):
     resolved: int = Field(default=1, ge=0, le=1)
     resolution_type: str = Field(default="AUTO_RESOLVED", min_length=1, max_length=64)
     status: str = Field(default="RESOLVED", min_length=1, max_length=32)
+
+
+class DoctorLoginRequest(BaseModel):
+    doctor_id: str = Field(..., min_length=3, max_length=32)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class SlotAvailabilityItem(BaseModel):
+    slot_id: str = Field(..., min_length=3, max_length=64)
+    status: Literal["OPEN", "BLOCKED"]
+
+
+class DoctorProfileUpdateRequest(BaseModel):
+    qualification: str | None = Field(default=None, min_length=2, max_length=120)
+    license_number: str | None = Field(default=None, min_length=3, max_length=64)
+    license_valid_until: str | None = Field(default=None, min_length=10, max_length=16)
+    bio_short: str | None = Field(default=None, min_length=4, max_length=240)
+    fee_inr: int | None = Field(default=None, ge=0, le=50000)
+    default_service: str | None = Field(default=None, min_length=2, max_length=80)
+    slot_updates: list[SlotAvailabilityItem] | None = Field(default=None, max_length=48)
+
+
+class TicketStatusUpdateRequest(BaseModel):
+    status: Literal["PENDING", "RESOLVED"]
+
+
+class SessionInputRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=400)
+    doctor_id: str | None = Field(default=None, max_length=32)
+    doctor_name: str | None = Field(default=None, max_length=120)
+    call_secret: str | None = Field(default=None, max_length=128)
+    selection_id: str | None = Field(default=None, max_length=96)
+
+
+class FallbackTicketIngest(BaseModel):
+    reason: str = Field(..., min_length=2, max_length=240)
+    intent: str = Field(default="llm_fallback_callback", min_length=2, max_length=64)
+    source: Literal["WAITLIST", "LLM_FALLBACK", "ESCALATION"] = "LLM_FALLBACK"
+    preferred_doctor: str = Field(default="Dr. Ananya Mehta (MD)", max_length=80)
+    caller_phone: str = Field(default="", max_length=24)
+    summary_points: list[str] = Field(default_factory=list, max_length=6)
+
+
+def require_doctor_token(
+    x_doctor_token: str | None = Header(default=None, alias="X-Doctor-Token"),
+) -> str:
+    """Protect doctor admin dashboard, profile, and callback ticket endpoints."""
+    doc_id = clinic.authenticate_doctor_token(x_doctor_token)
+    if not doc_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Doctor authentication required. Please sign in to access the doctor admin panel.",
+        )
+    return doc_id
 
 
 # ----------------------------------------------------------------------
@@ -614,10 +694,8 @@ def overview(
         handoff_rows = conn.execute("SELECT * FROM handoff_tickets ORDER BY created_at DESC LIMIT 15").fetchall()
         prop_rows = conn.execute("SELECT * FROM improvement_proposals ORDER BY created_at DESC").fetchall()
         active_cfg = conn.execute("SELECT version_id FROM config_versions WHERE active = 1").fetchone()
-        doctors = [
-            dict(r)
-            for r in conn.execute("SELECT id, name, specialty, default_service, fee_inr FROM doctors ORDER BY id ASC").fetchall()
-        ]
+        ticket_counts = summarize_ticket_counts(conn)
+    doctors = clinic.list_public_doctors()
 
     total_calls = len(sessions)
     resolved_calls = sum(1 for s in sessions if s["resolved"] == 1)
@@ -646,20 +724,26 @@ def overview(
     ]
 
     proposals = []
-    for pr in prop_rows:
-        item = dict(pr)
-        item["evidence_sessions"] = json.loads(item.pop("evidence_sessions_json"))
-        item["proposed_diff"] = json.loads(item.pop("proposed_diff_json"))
-        item["generated_test"] = json.loads(item.pop("generated_test_json"))
-        item.pop("previous_snapshot_json", None)
-        proposals.append(item)
+    with db_lock(conn):
+        for pr in prop_rows:
+            item = dict(pr)
+            item["evidence_sessions"] = json.loads(item.pop("evidence_sessions_json"))
+            item["proposed_diff"] = json.loads(item.pop("proposed_diff_json"))
+            item["generated_test"] = json.loads(item.pop("generated_test_json"))
+            item.pop("previous_snapshot_json", None)
+            item["validation"] = validate_proposal(conn, str(item["id"]))
+            proposals.append(item)
+
+    completion_rate = round((resolved_calls / total_calls) * 100.0, 1) if total_calls > 0 else None
 
     return {
         "providers": get_provider_status(),
         "doctors": doctors,
+        "ticket_counts": ticket_counts,
         "metrics": {
             "total_calls": total_calls,
             "resolved_calls": resolved_calls,
+            "task_completion_rate_pct": completion_rate,
             "false_confirmations": spoken_false,
             "blocked_unverified_claims": blocked_claims,
             "p50_latency_ms": p50,
@@ -667,6 +751,7 @@ def overview(
             "latest_waterfall": latest_waterfall,
             "total_cost_usd": total_cost,
             "cost_per_resolved_call_usd": cost_per_resolved,
+            "cost_model": "STT + LLM (cached prefix) + TTS + LiveKit WebRTC",
         },
         "chaos": chaos_state.to_dict(),
         "appointments": appointments,
@@ -675,6 +760,125 @@ def overview(
         "active_config_version": active_cfg["version_id"] if active_cfg else "v1",
         "active_session_token": sessions[0]["session_token"] if sessions else None,
     }
+
+
+@app.get("/api/doctors/public")
+def get_public_doctors() -> dict[str, Any]:
+    return {"doctors": clinic.list_public_doctors()}
+
+
+@app.post("/api/admin/doctor/login")
+def admin_doctor_login(request: Request, body: DoctorLoginRequest) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else "unknown"
+    res = clinic.login_doctor(body.doctor_id, body.password, client_ip=client_ip)
+    if not res.get("ok"):
+        err = res.get("error", "")
+        if err == "DOCTOR_LOGIN_LOCKED":
+            retry = int(res.get("retry_after_seconds", 60))
+            raise HTTPException(
+                status_code=429,
+                detail=res.get("message", "Too many failed login attempts."),
+                headers={"Retry-After": str(retry)},
+            )
+        raise HTTPException(status_code=401, detail=res.get("message", "Invalid doctor ID or password."))
+    return res
+
+
+@app.post("/api/admin/doctor/logout")
+def admin_doctor_logout(x_doctor_token: str | None = Header(default=None, alias="X-Doctor-Token")) -> dict[str, bool]:
+    clinic.logout_doctor(x_doctor_token)
+    return {"ok": True}
+
+
+@app.get("/api/admin/doctor/dashboard")
+def admin_doctor_dashboard(
+    ticket_status: str = "ALL",
+    doctor_id: str = Depends(require_doctor_token),
+) -> dict[str, Any]:
+    res = clinic.get_doctor_dashboard(doctor_id, ticket_status=ticket_status)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("message", "Doctor profile not found."))
+    return res
+
+
+@app.put("/api/admin/doctor/profile")
+def admin_doctor_profile_update(
+    body: DoctorProfileUpdateRequest,
+    doctor_id: str = Depends(require_doctor_token),
+) -> dict[str, Any]:
+    res = clinic.update_doctor_profile(
+        doctor_id,
+        qualification=body.qualification,
+        license_number=body.license_number,
+        license_valid_until=body.license_valid_until,
+        bio_short=body.bio_short,
+        fee_inr=body.fee_inr,
+        default_service=body.default_service,
+        slot_updates=[{"slot_id": s.slot_id, "status": s.status} for s in body.slot_updates]
+        if body.slot_updates is not None
+        else None,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message", "Could not update doctor profile."))
+    return res
+
+
+@app.patch("/api/admin/doctor/tickets/{ticket_id}")
+def admin_doctor_ticket_update(
+    ticket_id: str,
+    body: TicketStatusUpdateRequest,
+    doctor_id: str = Depends(require_doctor_token),
+) -> dict[str, Any]:
+    res = clinic.update_callback_ticket_status(doctor_id, ticket_id, body.status)
+    if not res.get("ok"):
+        err = res.get("error")
+        code = 403 if err == "FORBIDDEN_OTHER_DOCTOR" else 404 if err == "NOT_FOUND" else 400
+        raise HTTPException(status_code=code, detail=res.get("message", "Unable to update callback ticket."))
+    return res
+
+
+@app.post("/api/session/{session_token}/input")
+def submit_session_input(
+    session_token: str,
+    body: SessionInputRequest,
+    x_call_secret: str | None = Header(default=None, alias="X-Call-Secret"),
+    x_operator_key: str | None = Header(default=None, alias="X-Operator-Key"),
+) -> dict[str, Any]:
+    is_op = bool(x_operator_key and secrets.compare_digest(x_operator_key, _expected_operator_key()))
+    has_secret = clinic.verify_call_secret(session_token, body.call_secret or x_call_secret)
+    if not is_op and not has_secret:
+        raise HTTPException(status_code=401, detail="Active session capability required.")
+    with db_lock(conn):
+        sess = conn.execute("SELECT status FROM call_sessions WHERE session_token = ?", (session_token,)).fetchone()
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    log_call_event(conn, session_token, "transcript", {"role": "user", "text": body.text.strip()})
+    if body.doctor_id or body.doctor_name:
+        log_call_event(
+            conn,
+            session_token,
+            "doctor_selected",
+            {
+                "doctor_id": body.doctor_id,
+                "doctor_name": body.doctor_name,
+                "selection_id": body.selection_id,
+            },
+        )
+    return {"ok": True}
+
+
+@app.post("/api/internal/session/{session_token}/fallback-ticket", dependencies=[Depends(require_operator_key)])
+def ingest_fallback_ticket(session_token: str, body: FallbackTicketIngest) -> dict[str, Any]:
+    clinic.register_session(session_token=session_token, room_name="worker-room")
+    return clinic.create_handoff_ticket(
+        session_token=session_token,
+        reason=body.reason,
+        intent=body.intent,
+        summary_points=body.summary_points or [body.reason],
+        preferred_doctor=body.preferred_doctor,
+        caller_phone=body.caller_phone,
+        source=body.source,
+    )
 
 
 @app.post("/api/patient/reset-pin")
@@ -747,20 +951,34 @@ def accept_handoff(ticket_id: str) -> dict[str, Any]:
 
 @app.post("/api/improvements/analyze", dependencies=[Depends(require_operator_key)])
 def analyze_improvements() -> dict[str, Any]:
-    return {"proposals": generate_improvement_proposals(conn)}
+    with db_lock(conn):
+        return {"proposals": generate_improvement_proposals(conn)}
+
+
+@app.post("/api/improvements/{proposal_id}/validate", dependencies=[Depends(require_operator_key)])
+def validate_improvement(proposal_id: str) -> dict[str, Any]:
+    with db_lock(conn):
+        res = validate_proposal(conn, proposal_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    return res
 
 
 @app.post("/api/improvements/{proposal_id}/approve", dependencies=[Depends(require_operator_key)])
 def approve_improvement(proposal_id: str) -> dict[str, Any]:
-    res = approve_proposal(conn, proposal_id)
+    with db_lock(conn):
+        res = approve_proposal(conn, proposal_id)
     if not res.get("ok"):
+        if res.get("error") == "VALIDATION_FAILED":
+            raise HTTPException(status_code=400, detail={"error": "VALIDATION_FAILED", "details": res.get("details", [])})
         raise HTTPException(status_code=404, detail="Proposal not found")
     return res
 
 
 @app.post("/api/improvements/{proposal_id}/rollback", dependencies=[Depends(require_operator_key)])
 def rollback_improvement(proposal_id: str) -> dict[str, Any]:
-    res = rollback_proposal(conn, proposal_id)
+    with db_lock(conn):
+        res = rollback_proposal(conn, proposal_id)
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail="Proposal not found")
     return res
@@ -806,15 +1024,12 @@ def ingest_usage(session_token: str, body: UsageIngest) -> dict[str, bool]:
 
 @app.post("/api/demo/reset", dependencies=[Depends(require_operator_key)])
 def reset_demo() -> dict[str, str]:
-    global conn, clinic
-    old_conn = conn
-    with db_lock(old_conn):
-        old_conn.close()
+    with db_lock(conn):
         chaos_state.force_slot_race = False
         chaos_state.force_timeout_after_commit = False
         chaos_state.operator_offline = False
-        conn = init_db(reset=True)
-        clinic = ClinicService(conn, chaos_state)
+        reset_db_in_place(conn)
+        clinic.reset_in_memory_state()
     return {"status": "reset"}
 
 
