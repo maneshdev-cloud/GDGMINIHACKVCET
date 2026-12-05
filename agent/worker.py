@@ -271,12 +271,21 @@ async def entrypoint(ctx: JobContext) -> None:
         fallback_llms=fallback_llms,
         on_safe_mode_fallback=_create_safe_mode_ticket,
     )
+    effective_turn_handling = {
+        **turn_handling,
+        "preemptive_generation": {
+            **(turn_handling.get("preemptive_generation") or {}),
+            "enabled": True,
+            "preemptive_tts": False,
+        },
+    }
     session = AgentSession(
         stt=stt_inst,
         vad=vad_inst,
         llm=primary_llm_inst,
         tts=tts_inst,
-        turn_handling=turn_handling,
+        turn_handling=effective_turn_handling,
+        preemptive_generation=True,
         max_tool_steps=5,
     )
 
