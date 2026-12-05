@@ -6,7 +6,15 @@ import asyncio
 import json
 import os
 import time
+import weakref
 from typing import Any
+
+import certifi
+
+# Point OpenSSL/httpx/aiohttp at certifi CA bundle instead of blocking on Windows Registry cert scans
+# (skip only when an explicit HTTPS_PROXY uses an enterprise/local MITM CA from the OS trust store).
+if not (os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")):
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
 import httpx
 from dotenv import load_dotenv
@@ -162,12 +170,26 @@ def _estimate_cost_usd(
     )["total_cost_usd"]
 
 
+_HTTP_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_shared_http_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    client = _HTTP_CLIENTS_BY_LOOP.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(timeout=2.0)
+        _HTTP_CLIENTS_BY_LOOP[loop] = client
+    return client
+
+
 async def _fetch_active_addendum(backend_url: str) -> str:
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            resp = await client.get(f"{backend_url}/api/config/active")
-            if resp.status_code == 200:
-                return str(resp.json().get("prompt_addendum", ""))
+        client = _get_shared_http_client()
+        resp = await client.get(f"{backend_url}/api/config/active")
+        if resp.status_code == 200:
+            return str(resp.json().get("prompt_addendum", ""))
     except Exception:
         pass
     return ""
@@ -176,8 +198,8 @@ async def _fetch_active_addendum(backend_url: str) -> str:
 async def _post_json(url: str, payload: dict[str, Any]) -> None:
     op_key = os.getenv("OPERATOR_KEY", "veridesk-op-demo").strip() or "veridesk-op-demo"
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            await client.post(url, json=payload, headers={"X-Operator-Key": op_key})
+        client = _get_shared_http_client()
+        await client.post(url, json=payload, headers={"X-Operator-Key": op_key})
     except Exception:
         pass
 
