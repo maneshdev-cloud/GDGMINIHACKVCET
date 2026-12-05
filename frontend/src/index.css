@@ -878,17 +878,26 @@ input:focus-visible,
   gap: 8px;
 }
 
+.voice-new-patient-slot {
+  flex: 0 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 24px 0;
+}
+
 .voice-new-patient-hint {
-  font-size: 12.5px;
-  line-height: 1.45;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  font-size: clamp(12.25px, 0.92vw, 13.75px);
+  line-height: 1.4;
   color: var(--ink-secondary);
   background: rgba(20, 184, 166, 0.08);
   border: 1px solid rgba(45, 212, 191, 0.22);
   border-radius: 10px;
-  padding: 8px 14px;
+  padding: 9px 16px;
   text-align: center;
-  width: 100%;
-  max-width: 480px;
+  text-wrap: balance;
 }
 
 .call-summary-card {
@@ -2502,9 +2511,17 @@ pre {
     height: 48px;
     min-height: 48px;
   }
+  .voice-new-patient-slot {
+    padding: 8px 14px 0;
+  }
   .voice-new-patient-hint {
-    padding: 7px 10px;
+    width: 100%;
+    max-width: 100%;
+    padding: 10px 14px;
     font-size: 12px;
+    line-height: 1.45;
+    text-wrap: balance;
+    overflow-wrap: break-word;
   }
   .call-summary-card {
     margin: 0 12px 10px;

@@ -1426,8 +1426,10 @@ export function Caller(props: CallerProps) {
         </div>
 
         {!props.verifiedPatientId && (
-          <div className="voice-new-patient-hint">
-            New patient? Just share your phone number on the call to set your 4-digit PIN.
+          <div className="voice-new-patient-slot">
+            <div className="voice-new-patient-hint">
+              New patient? Just share your phone number on the call to set your 4-digit PIN.
+            </div>
           </div>
         )}
 
@@ -1682,6 +1684,8 @@ function ConnectedCaller({
       if (elapsed > 20 && elapsed < 30000) {
         onLatencySample(elapsed);
       }
+      turnEndAtRef.current = null;
+    } else if (state === "listening" || state === "idle") {
       turnEndAtRef.current = null;
     }
     prevStateRef.current = state;
@@ -2027,8 +2031,10 @@ function ConnectedCaller({
       </div>
 
       {!verifiedPatientId && (
-        <div className="voice-new-patient-hint">
-          New patient? Just share your phone number on the call to set your 4-digit PIN.
+        <div className="voice-new-patient-slot">
+          <div className="voice-new-patient-hint">
+            New patient? Just share your phone number on the call to set your 4-digit PIN.
+          </div>
         </div>
       )}
 

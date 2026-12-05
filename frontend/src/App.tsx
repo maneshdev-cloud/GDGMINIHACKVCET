@@ -59,9 +59,12 @@ export interface AppointmentItem {
   doctor_name: string;
   service_type: string;
   slot_id: string;
+  start_iso?: string;
   date_label: string;
   time_label: string;
   status: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface HandoffTicketItem {
@@ -104,6 +107,7 @@ export interface OverviewMetrics {
   resolved_calls: number;
   task_completion_rate_pct?: number | null;
   false_confirmations: number;
+  blocked_unverified_claims?: number;
   p50_latency_ms: number | null;
   p95_latency_ms: number | null;
   latest_waterfall?: LatencyWaterfall | null;
@@ -324,29 +328,12 @@ function getPresenceStatus(
   };
 }
 
-const PATIENT_HINT_STORAGE_KEY = "veridesk.patient_hint";
+const LEGACY_PATIENT_HINT_STORAGE_KEY = "veridesk.patient_hint";
 
 interface PatientDisplayHint {
   patientId: string;
   patientName?: string | null;
   phone?: string | null;
-}
-
-function readStoredPatientHint(): PatientDisplayHint | null {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(PATIENT_HINT_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (typeof parsed.patientId !== "string" || !parsed.patientId.startsWith("PAT-")) return null;
-    return {
-      patientId: parsed.patientId,
-      patientName: typeof parsed.patientName === "string" ? parsed.patientName : null,
-      phone: typeof parsed.phone === "string" ? parsed.phone : null,
-    };
-  } catch {
-    return null;
-  }
 }
 
 function getLiveVerifiedPatient(
@@ -411,13 +398,14 @@ export default function App() {
   const [mobileCallTab, setMobileCallTab] = useState<MobileCallPane>("conversation");
   const [legalTab, setLegalTab] = useState<LegalTab | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [patientHint, setPatientHint] = useState<PatientDisplayHint | null>(readStoredPatientHint);
+  const [patientHint, setPatientHint] = useState<PatientDisplayHint | null>(null);
   const [callEndedSummary, setCallEndedSummary] = useState<CallEndedSummaryData | null>(null);
 
   const secondaryRef = useRef<HTMLDivElement>(null);
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const userEndedCallRef = useRef<boolean>(false);
   const preserveOnNextStartRef = useRef<boolean>(false);
+  const baselineRemoteTokenRef = useRef<string | null | undefined>(undefined);
   const latestTranscriptsRef = useRef<TranscriptEntry[]>([]);
   const latestEventsRef = useRef<CallEventItem[]>([]);
   const latestAppointmentsRef = useRef<AppointmentItem[]>([]);
@@ -425,63 +413,100 @@ export default function App() {
   const hasConnectedOnceRef = useRef<boolean>(false);
   const consecutiveFailuresRef = useRef<number>(0);
 
-  const syncBackend = useCallback(async (): Promise<number> => {
-    try {
-      const ovRes = await fetch("/api/overview");
-      if (ovRes.status === 429) {
-        const retrySec = Math.max(2, Number(ovRes.headers.get("Retry-After")) || 10);
-        consecutiveFailuresRef.current += 1;
-        setNetworkNotice({
-          kind: "rate_limit",
-          message: `Sync paused briefly due to high request volume — resuming in ${retrySec}s.`,
-        });
-        return retrySec * 1000;
-      }
-      if (!ovRes.ok) {
-        throw new Error(`HTTP ${ovRes.status}`);
-      }
-      const data: OverviewResponse = await ovRes.json();
-      setOverview(data);
-
-      const targetToken = livekitConn ? sessionToken : (data.active_session_token ?? sessionToken);
-      if (targetToken) {
-        if (!livekitConn && targetToken !== sessionToken) {
-          setSessionToken(targetToken);
+  const syncBackend = useCallback(
+    async (overrideToken?: string | null, overrideSecret?: string | null): Promise<number> => {
+      try {
+        const effectiveToken = overrideToken !== undefined ? overrideToken : sessionToken;
+        const effectiveSecret = overrideSecret !== undefined ? overrideSecret : ownCallSecret;
+        const capHeaders: Record<string, string> = {};
+        if (effectiveSecret) {
+          capHeaders["X-Call-Secret"] = effectiveSecret;
         }
-        const sRes = await fetch(`/api/session/${targetToken}`);
-        if (sRes.status === 429) {
-          const retrySec = Math.max(2, Number(sRes.headers.get("Retry-After")) || 10);
+        const ovUrl = effectiveToken
+          ? `/api/overview?session_token=${encodeURIComponent(effectiveToken)}`
+          : "/api/overview";
+        const ovRes = await fetch(ovUrl, { headers: capHeaders });
+        if (ovRes.status === 429) {
+          const retrySec = Math.max(2, Number(ovRes.headers.get("Retry-After")) || 10);
+          consecutiveFailuresRef.current += 1;
           setNetworkNotice({
             kind: "rate_limit",
-            message: `Session sync paused briefly — resuming in ${retrySec}s.`,
+            message: `Sync paused briefly due to high request volume — resuming in ${retrySec}s.`,
           });
           return retrySec * 1000;
         }
-        if (sRes.ok) {
-          const sData: SessionDetail = await sRes.json();
-          setSessionDetail(sData);
+        if (!ovRes.ok) {
+          throw new Error(`HTTP ${ovRes.status}`);
         }
-      }
+        const data: OverviewResponse = await ovRes.json();
+        setOverview(data);
 
-      consecutiveFailuresRef.current = 0;
-      hasConnectedOnceRef.current = true;
-      setNetworkNotice((prev) => (prev?.kind === "livekit" ? prev : null));
-      return BASE_POLL_MS;
-    } catch {
-      const fails = consecutiveFailuresRef.current + 1;
-      consecutiveFailuresRef.current = fails;
-      const delay = Math.min(MAX_BACKOFF_MS, BASE_POLL_MS * Math.pow(2, Math.min(fails - 1, 3)));
-      if (fails >= 2) {
-        setNetworkNotice({
-          kind: "offline",
-          message: hasConnectedOnceRef.current
-            ? `Lost connection to clinic backend — retrying automatically (${Math.round(delay / 1000)}s)…`
-            : `Clinic backend API (:8000) is not running — retrying (${Math.round(delay / 1000)}s). Start FastAPI backend to sync bookings & calls.`,
-        });
+        // On fresh load/reload, record the existing DB session token as baseline so an old call
+        // or mock run never pre-populates Verified patient state until a new call starts.
+        if (baselineRemoteTokenRef.current === undefined) {
+          baselineRemoteTokenRef.current = data.active_session_token ?? null;
+        }
+        const newlyStartedRemoteToken =
+          overrideToken === undefined &&
+          data.active_session_token &&
+          data.active_session_token !== baselineRemoteTokenRef.current
+            ? data.active_session_token
+            : null;
+
+        const targetToken = livekitConn ? effectiveToken : (effectiveToken ?? newlyStartedRemoteToken);
+        if (targetToken) {
+          if (!livekitConn && targetToken !== effectiveToken) {
+            setSessionToken(targetToken);
+          }
+          const sessHeaders: Record<string, string> = {};
+          if (effectiveSecret && targetToken === effectiveToken) {
+            sessHeaders["X-Call-Secret"] = effectiveSecret;
+          }
+          const sRes = await fetch(`/api/session/${targetToken}`, { headers: sessHeaders });
+          if (sRes.status === 429) {
+            const retrySec = Math.max(2, Number(sRes.headers.get("Retry-After")) || 10);
+            setNetworkNotice({
+              kind: "rate_limit",
+              message: `Session sync paused briefly — resuming in ${retrySec}s.`,
+            });
+            return retrySec * 1000;
+          }
+          if (sRes.ok) {
+            const sData: SessionDetail = await sRes.json();
+            setSessionDetail(sData);
+          }
+        }
+
+        consecutiveFailuresRef.current = 0;
+        hasConnectedOnceRef.current = true;
+        setNetworkNotice((prev) => (prev?.kind === "livekit" ? prev : null));
+        return BASE_POLL_MS;
+      } catch {
+        const fails = consecutiveFailuresRef.current + 1;
+        consecutiveFailuresRef.current = fails;
+        const delay = Math.min(MAX_BACKOFF_MS, BASE_POLL_MS * Math.pow(2, Math.min(fails - 1, 3)));
+        if (fails >= 2) {
+          setNetworkNotice({
+            kind: "offline",
+            message: hasConnectedOnceRef.current
+              ? `Lost connection to clinic backend — retrying automatically (${Math.round(delay / 1000)}s)…`
+              : `Clinic backend API (:8000) is not running — retrying (${Math.round(delay / 1000)}s). Start FastAPI backend to sync bookings & calls.`,
+          });
+        }
+        return delay;
       }
-      return delay;
+    },
+    [sessionToken, ownCallSecret, livekitConn],
+  );
+
+  // Clear any legacy localStorage patient hint so every fresh page load starts unverified.
+  useEffect(() => {
+    try {
+      window.localStorage?.removeItem(LEGACY_PATIENT_HINT_STORAGE_KEY);
+    } catch {
+      // Storage unavailable
     }
-  }, [sessionToken, livekitConn]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -601,15 +626,16 @@ export default function App() {
         setAgentVoiceState("idle");
         return;
       }
+      const nextSecret = typeof data.call_secret === "string" ? data.call_secret : null;
       setSessionToken(data.session_token);
-      setOwnCallSecret(typeof data.call_secret === "string" ? data.call_secret : null);
+      setOwnCallSecret(nextSecret);
       if (data.token && data.url) {
         setLivekitConn({ url: data.url, token: data.token, roomName: data.room_name });
       } else {
         setCallError(data.warning || "Voice service credentials are not configured in .env yet.");
         setAgentVoiceState("idle");
       }
-      void syncBackend();
+      void syncBackend(data.session_token, nextSecret);
     } catch (err) {
       setCallError(err instanceof Error ? err.message : "Could not reach clinic backend.");
       setAgentVoiceState("idle");
@@ -641,13 +667,20 @@ export default function App() {
     userEndedCallRef.current = true;
     preserveOnNextStartRef.current = false;
     capturePostCallSummary();
+    baselineRemoteTokenRef.current = overview?.active_session_token ?? sessionToken ?? null;
     setPreservedTranscripts([]);
     latestTranscriptsRef.current = [];
+    setLiveEvents([]);
+    setSessionDetail(null);
+    setSessionToken(null);
+    setPatientHint(null);
     setMediaIssue(null);
     setLivekitConn(null);
     setOwnCallSecret(null);
+    setClientLatencies([]);
     setAgentVoiceState("idle");
     setNetworkNotice((prev) => (prev?.kind === "livekit" ? null : prev));
+    void syncBackend(null, null);
   };
 
   const handleDataEvent = useCallback(
@@ -730,8 +763,9 @@ export default function App() {
   const pendingHandoffs = (overview?.handoff_tickets ?? []).filter((t) => t.status === "PENDING");
   const presence = getPresenceStatus(effectiveConnected, mergedEvents, pendingHandoffs.length, effectiveVoiceState);
   const liveVerified = getLiveVerifiedPatient(sessionDetail, mergedEvents);
-  const activeVerifiedId = liveVerified.id ?? patientHint?.patientId ?? null;
-  const activeVerifiedName = liveVerified.name ?? (liveVerified.id ? null : patientHint?.patientName ?? null);
+  const activeVerifiedId = (livekitConn || simulationActive) ? liveVerified.id : null;
+  const activeVerifiedName =
+    (livekitConn || simulationActive) ? (liveVerified.name ?? patientHint?.patientName ?? null) : null;
 
   latestEventsRef.current = mergedEvents;
   latestAppointmentsRef.current = overview?.appointments ?? [];
@@ -755,9 +789,20 @@ export default function App() {
     }
   }, [dbReceiptCount, syncBackend]);
 
-  // Persist strictly non-sensitive display/session hints (patient_id, name, phone) so Your Appointments stays synced; never store PINs.
+  const prevVerifiedIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!liveVerified.id) return;
+    if (activeVerifiedId !== prevVerifiedIdRef.current) {
+      prevVerifiedIdRef.current = activeVerifiedId;
+      void syncBackend();
+    }
+  }, [activeVerifiedId, syncBackend]);
+
+  // Keep in-memory display hint strictly scoped to the active call session; never persist to localStorage.
+  useEffect(() => {
+    if (!liveVerified.id) {
+      setPatientHint(null);
+      return;
+    }
     const nextHint: PatientDisplayHint = {
       patientId: liveVerified.id,
       patientName: liveVerified.name,
@@ -770,11 +815,6 @@ export default function App() {
         ? prev
         : nextHint,
     );
-    try {
-      window.localStorage?.setItem(PATIENT_HINT_STORAGE_KEY, JSON.stringify(nextHint));
-    } catch {
-      // Storage unavailable
-    }
   }, [liveVerified.id, liveVerified.name, liveVerified.phone, patientHint?.phone]);
 
   const handleDoctorAuthSuccess = useCallback((token: string, doctor: DoctorProfileItem) => {
@@ -1221,6 +1261,15 @@ export default function App() {
                         kind: "livekit",
                         message: "Voice connection dropped unexpectedly — tap Reconnect Call to continue without losing your transcript.",
                       });
+                    } else {
+                      baselineRemoteTokenRef.current = overview?.active_session_token ?? sessionToken ?? null;
+                      setLiveEvents([]);
+                      setSessionDetail(null);
+                      setSessionToken(null);
+                      setOwnCallSecret(null);
+                      setClientLatencies([]);
+                      setPatientHint(null);
+                      void syncBackend(null, null);
                     }
                     userEndedCallRef.current = false;
                   }}
@@ -1436,19 +1485,11 @@ export default function App() {
         activePhoneHint={patientHint?.phone ?? null}
         onClose={() => setSettingsOpen(false)}
         onPinResetSuccess={(pid, pname) => {
-          setPatientHint((prev) => {
-            const nextHint: PatientDisplayHint = {
-              patientId: pid,
-              patientName: pname,
-              phone: prev?.phone ?? null,
-            };
-            try {
-              window.localStorage?.setItem(PATIENT_HINT_STORAGE_KEY, JSON.stringify(nextHint));
-            } catch {
-              // Storage unavailable
-            }
-            return nextHint;
-          });
+          setPatientHint((prev) => ({
+            patientId: pid,
+            patientName: pname,
+            phone: prev?.phone ?? null,
+          }));
         }}
       />
 

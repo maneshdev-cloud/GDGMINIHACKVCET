@@ -212,6 +212,7 @@ async def entrypoint(ctx: JobContext) -> None:
         },
     )
 
+    call_started_at = time.monotonic()
     latencies_ms: list[float] = []
     usage_totals: dict[str, Any] = {
         "stt_seconds": 0.0,
@@ -393,8 +394,10 @@ async def entrypoint(ctx: JobContext) -> None:
     def _on_agent_state(ev: Any) -> None:
         new_st = getattr(ev, "new_state", None)
         agent.agent_is_speaking = new_st in ("speaking", "thinking")
-        if new_st == "listening" and agent.idle_nudge_stage == 0:
-            agent.last_caller_activity_at = time.monotonic()
+        if new_st == "listening":
+            turn_timing["user_ended_at"] = None
+            if agent.idle_nudge_stage == 0:
+                agent.last_caller_activity_at = time.monotonic()
         if new_st == "speaking" and turn_timing["user_ended_at"] is not None:
             turn_ms = round((time.perf_counter() - turn_timing["user_ended_at"]) * 1000.0, 1)
             turn_timing["user_ended_at"] = None
@@ -412,6 +415,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 },
                 agent.turn_id,
             )
+            asyncio.create_task(_sync_session_usage(is_final=False))
 
     active_stt_seg_id: str | None = None
     last_final_stt_seg_id: str | None = None
@@ -539,8 +543,9 @@ async def entrypoint(ctx: JobContext) -> None:
                 "llm_output_tokens": out_t,
             }
         )
+        asyncio.create_task(_sync_session_usage(is_final=False))
 
-    async def _flush_final_usage() -> None:
+    async def _sync_session_usage(*, is_final: bool) -> None:
         sorted_lat = sorted(latencies_ms)
         p50 = round(sorted_lat[len(sorted_lat) // 2], 1) if sorted_lat else None
         p95 = round(sorted_lat[min(len(sorted_lat) - 1, int(0.95 * (len(sorted_lat) - 1)))], 1) if sorted_lat else None
@@ -552,9 +557,12 @@ async def entrypoint(ctx: JobContext) -> None:
             usage_totals["llm_input_tokens"],
             usage_totals["llm_cached_tokens"],
             usage_totals["llm_output_tokens"],
+            call_duration_seconds=max(0.0, time.monotonic() - call_started_at),
         )
         cost = breakdown["total_cost_usd"]
-        resolved = 1 if agent.workflow_state.get("phase") in ("DB_VERIFIED", "HANDED_OFF") or len(latencies_ms) > 0 else 0
+        resolved = 1 if agent.workflow_state.get("phase") in ("DB_VERIFIED", "HANDED_OFF") else 0
+        if is_final and not resolved and len(latencies_ms) > 0:
+            resolved = 1
         emit_telemetry("cost_breakdown", breakdown, agent.turn_id)
         await _post_json(
             f"{backend_url}/api/internal/session/{session_token}/usage",
@@ -564,10 +572,14 @@ async def entrypoint(ctx: JobContext) -> None:
                 "p50_latency_ms": p50,
                 "p95_latency_ms": p95,
                 "resolved": resolved,
-                "resolution_type": agent.turn_handoff_status or ("AUTO_RESOLVED" if resolved else "UNRESOLVED"),
-                "status": "HANDED_OFF" if agent.turn_handoff_status else ("RESOLVED" if resolved else "FAILED"),
+                "resolution_type": agent.turn_handoff_status or ("AUTO_RESOLVED" if resolved else ("IN_PROGRESS" if not is_final else "UNRESOLVED")),
+                "status": "ACTIVE" if not is_final else ("HANDED_OFF" if agent.turn_handoff_status else ("RESOLVED" if resolved else "FAILED")),
+                "final": is_final,
             },
         )
+
+    async def _flush_final_usage() -> None:
+        await _sync_session_usage(is_final=True)
 
     watcher_closed = False
 

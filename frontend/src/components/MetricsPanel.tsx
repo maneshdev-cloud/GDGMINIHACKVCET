@@ -33,6 +33,15 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
   const latestTiming: LatencyWaterfall | null = latencyEvents.length
     ? (latencyEvents[latencyEvents.length - 1].payload as LatencyWaterfall)
     : (metrics?.latest_waterfall ?? null);
+  const costEvents = events.filter((e) => e.event_type === "cost_breakdown");
+  const latestCostEv = costEvents.length
+    ? (costEvents[costEvents.length - 1].payload as Record<string, unknown>)
+    : null;
+  const liveCostNum =
+    typeof latestCostEv?.total_cost_usd === "number"
+      ? Math.max(sessionDetail?.session.total_cost_usd ?? 0, latestCostEv.total_cost_usd)
+      : (sessionDetail?.session.total_cost_usd ?? null);
+  const hasAnyCalls = (metrics?.total_calls ?? 0) > 0;
   const latestClientAudio = clientLatencies.length ? clientLatencies[clientLatencies.length - 1] : null;
   const formatMs = (v: number | null | undefined) => (v !== null && v !== undefined ? `${Math.round(v)} ms` : "—");
 
@@ -90,11 +99,17 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
             {costPerResolved !== null && costPerResolved !== undefined ? `$${costPerResolved.toFixed(5)}` : "—"}
           </span>
           <span className="kpi-foot tabular">
-            {metrics?.resolved_calls ?? 0}/{metrics?.total_calls ?? 0} resolved
-            {metrics?.task_completion_rate_pct !== null && metrics?.task_completion_rate_pct !== undefined
-              ? ` (${metrics.task_completion_rate_pct}%)`
-              : ""}{" "}
-            · ${(metrics?.total_cost_usd ?? 0).toFixed(4)}
+            {hasAnyCalls ? (
+              <>
+                {metrics?.resolved_calls ?? 0}/{metrics?.total_calls ?? 0} resolved
+                {metrics?.task_completion_rate_pct !== null && metrics?.task_completion_rate_pct !== undefined
+                  ? ` (${metrics.task_completion_rate_pct}%)`
+                  : ""}{" "}
+                · ${(metrics?.total_cost_usd ?? 0).toFixed(5)} total
+              </>
+            ) : (
+              "No live calls recorded yet"
+            )}
           </span>
         </div>
 
@@ -104,9 +119,11 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
             className="kpi-number"
             style={{
               color:
-                p95Display !== null && p95Display !== undefined && p95Display <= TARGET_TURN_MS
-                  ? "var(--mint-300)"
-                  : "var(--amber-400)",
+                p95Display === null || p95Display === undefined
+                  ? "var(--ink-muted)"
+                  : p95Display <= TARGET_TURN_MS
+                    ? "var(--mint-300)"
+                    : "var(--amber-400)",
             }}
           >
             {p95Display !== null && p95Display !== undefined ? `${Math.round(p95Display)} ms` : "—"}
@@ -124,20 +141,20 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
           >
             {metrics?.false_confirmations ?? 0}
           </span>
-          <span className="kpi-foot">
-            Per-turn <code>db_verified</code> gate enforced
+          <span className="kpi-foot tabular">
+            Blocked unverified claims: {metrics?.blocked_unverified_claims ?? 0}
           </span>
         </div>
 
         <div className="kpi-tile">
           <span className="kpi-label">Active Session Usage</span>
-          <span className="kpi-number" style={{ fontSize: 17 }}>
-            {sessionDetail ? `$${sessionDetail.session.total_cost_usd.toFixed(5)}` : "Idle"}
+          <span className="kpi-number" style={{ fontSize: 17, color: liveCostNum !== null ? "var(--ink-primary)" : "var(--ink-muted)" }}>
+            {liveCostNum !== null ? `$${liveCostNum.toFixed(5)}` : "—"}
           </span>
           <span className="kpi-foot tabular">
             {sessionDetail
               ? `${sessionDetail.session.stt_seconds.toFixed(1)}s STT · ${sessionDetail.session.tts_chars} TTS chars · ${sessionDetail.session.llm_cached_tokens} cached`
-              : "Start or simulate a call to stream usage"}
+              : "No active session"}
           </span>
         </div>
       </div>
@@ -233,7 +250,7 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
               <ShieldCheck size={15} color="#2dd4bf" aria-hidden="true" /> Runtime &amp; Session Details
             </div>
             <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-              Config {overview?.active_config_version ?? "v1"}
+              Config {overview?.active_config_version ?? "—"}
             </span>
           </div>
 
@@ -241,13 +258,13 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 8, borderBottom: "1px solid var(--line-subtle)" }}>
               <span style={{ color: "var(--ink-muted)" }}>Speech Pipeline (STT/TTS)</span>
               <span className="mono" style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
-                {overview?.providers.speech_provider ?? "deepgram"}
+                {overview?.providers.speech_provider ?? "—"}
               </span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 8, borderBottom: "1px solid var(--line-subtle)" }}>
               <span style={{ color: "var(--ink-muted)" }}>Reasoning Model</span>
               <span className="mono" style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
-                {overview?.providers.llm_provider ?? "google"}
+                {overview?.providers.llm_provider ?? "—"}
               </span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 8, borderBottom: "1px solid var(--line-subtle)" }}>
@@ -259,7 +276,7 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
                   fontWeight: 600,
                 }}
               >
-                {overview?.providers.livekit_configured ? "configured" : "dry-run only"}
+                {overview ? (overview.providers.livekit_configured ? "configured" : "dry-run only") : "—"}
               </span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 8, borderBottom: "1px solid var(--line-subtle)" }}>
@@ -289,7 +306,7 @@ export function MetricsPanel({ sessionDetail, events, overview, clientLatencies 
               lineHeight: 1.45,
             }}
           >
-            {metrics?.cost_model ?? "STT + LLM (cached prefix) + TTS + LiveKit WebRTC"} · Proof-Before-Promise confirms SQLite commits before billing or speaking confirmations.
+            {metrics?.cost_model ? `${metrics.cost_model} · ` : ""}Measured directly from SQLite session telemetry and Proof-Before-Promise verification logs.
           </div>
         </div>
       </div>

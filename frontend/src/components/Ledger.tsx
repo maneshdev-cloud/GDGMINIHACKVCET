@@ -5,8 +5,50 @@ import { cn } from "../lib/utils.ts";
 
 export type MobileCallPane = "conversation" | "proof" | "appointments";
 
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
+}
+
+function formatIsoDateHuman(iso?: string | null, fallbackSlotId?: string): string | null {
+  if (iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
+    if (m) {
+      const month = SHORT_MONTHS[Number(m[2]) - 1];
+      const day = Number(m[3]);
+      if (month && day >= 1 && day <= 31) {
+        return `${day} ${month} ${m[1]}`;
+      }
+    }
+  }
+  if (fallbackSlotId) {
+    const sm = /(\d{4})(\d{2})(\d{2})-\d{4}$/.exec(fallbackSlotId.trim());
+    if (sm) {
+      const month = SHORT_MONTHS[Number(sm[2]) - 1];
+      const day = Number(sm[3]);
+      if (month && day >= 1 && day <= 31) {
+        return `${day} ${month} ${sm[1]}`;
+      }
+    }
+  }
+  return null;
+}
+
+function formatAppointmentDateTime(apt: AppointmentItem): string {
+  const fullDate = formatIsoDateHuman(apt.start_iso, apt.slot_id) || apt.date_label;
+  return apt.time_label ? `${fullDate} · ${apt.time_label}` : fullDate;
+}
+
+function formatBookedDateTime(iso?: string | null): string | null {
+  const datePart = formatIsoDateHuman(iso);
+  if (!datePart || !iso) return datePart;
+  const tm = /T(\d{2}):(\d{2})/.exec(iso);
+  if (!tm) return datePart;
+  const h24 = Number(tm[1]);
+  const ampm = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${datePart}, ${h12}:${tm[2]} ${ampm}`;
 }
 
 function parseAppointmentIsoRange(apt: AppointmentItem): { startStamp: string; endStamp: string } {
@@ -17,8 +59,15 @@ function parseAppointmentIsoRange(apt: AppointmentItem): { startStamp: string; e
   let hh = 10;
   let mm = 0;
 
+  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(apt.start_iso || "");
   const slotMatch = /(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$/.exec(apt.slot_id || "");
-  if (slotMatch) {
+  if (isoMatch) {
+    y = Number(isoMatch[1]);
+    m = Number(isoMatch[2]);
+    d = Number(isoMatch[3]);
+    hh = Number(isoMatch[4]);
+    mm = Number(isoMatch[5]);
+  } else if (slotMatch) {
     y = Number(slotMatch[1]);
     m = Number(slotMatch[2]);
     d = Number(slotMatch[3]);
@@ -87,13 +136,18 @@ function downloadAppointmentIcs(apt: AppointmentItem): void {
 }
 
 function formatAppointmentReceipt(apt: AppointmentItem): string {
-  return [
+  const lines = [
     "Apex Care Clinic, Vasai — Appointment Receipt",
     `Booking ID: ${apt.id}`,
     `Doctor: ${apt.doctor_name}`,
-    `Date & Time: ${apt.date_label} · ${apt.time_label}`,
+    `Date & Time: ${formatAppointmentDateTime(apt)}`,
     `Service: ${apt.service_type || "Consultation"}`,
-  ].join("\n");
+  ];
+  const booked = formatBookedDateTime(apt.created_at);
+  if (booked) {
+    lines.push(`Booked On: ${booked}`);
+  }
+  return lines.join("\n");
 }
 
 interface LedgerProps {
@@ -802,12 +856,15 @@ export function Ledger({
     : appointments;
 
   const sortedAppointments = [...visibleAppointments].sort((a, b) => {
+    const aCancelled = a.status === "CANCELLED" ? 1 : 0;
+    const bCancelled = b.status === "CANCELLED" ? 1 : 0;
+    if (aCancelled !== bCancelled) return aCancelled - bCancelled;
     const aTouched = touchedIds.has(a.id) ? 0 : 1;
     const bTouched = touchedIds.has(b.id) ? 0 : 1;
     if (aTouched !== bTouched) return aTouched - bTouched;
-    const aCancelled = a.status === "CANCELLED" ? 1 : 0;
-    const bCancelled = b.status === "CANCELLED" ? 1 : 0;
-    return aCancelled - bCancelled;
+    const aKey = a.start_iso ?? a.slot_id;
+    const bKey = b.start_iso ?? b.slot_id;
+    return aKey.localeCompare(bKey);
   });
 
   return (
@@ -1006,13 +1063,17 @@ export function Ledger({
             <Calendar size={15} color="#2dd4bf" aria-hidden="true" /> Your Appointments
           </h2>
           <span className="mono" style={{ fontSize: 11.5, color: verifiedPatientId ? "#6ee7b7" : "var(--ink-muted)" }}>
-            {verifiedPatientId ? verifiedPatientName ?? verifiedPatientId : `${sortedAppointments.length} total`}
+            {verifiedPatientId
+              ? verifiedPatientName ?? verifiedPatientId
+              : sortedAppointments.length > 0
+                ? `${sortedAppointments.length} total`
+                : "Unverified"}
           </span>
         </div>
 
         {!verifiedPatientId && (
           <div style={{ padding: "0 20px 8px", fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.45 }}>
-            Verify phone &amp; PIN during a call to filter to your personal records.
+            Verify phone &amp; 4-digit PIN during a call to load your personal appointments.
           </div>
         )}
 
@@ -1038,6 +1099,8 @@ export function Ledger({
               const statusColor = isCancelled ? "#fca5a5" : isRescheduled ? "#38bdf8" : "#34d399";
               const wasUpdatedNow = touchedIds.has(apt.id);
               const activePulse = pulseMap.get(apt.id);
+              const scheduleLabel = formatAppointmentDateTime(apt);
+              const bookedLabel = formatBookedDateTime(apt.created_at);
 
               return (
                 <div
@@ -1092,19 +1155,41 @@ export function Ledger({
                   <div
                     className="tabular"
                     style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
                       fontSize: 12.5,
-                      color: isCancelled ? "var(--ink-muted)" : "var(--ink-secondary)",
+                      fontWeight: 550,
+                      color: isCancelled ? "var(--ink-muted)" : "var(--ink-primary)",
                       textDecoration: isCancelled ? "line-through" : undefined,
+                      flexWrap: "wrap",
                     }}
                   >
-                    {apt.date_label} · {apt.time_label}
-                    {apt.service_type ? ` · ${apt.service_type}` : ""}
+                    <Calendar
+                      size={12}
+                      aria-hidden="true"
+                      style={{ flexShrink: 0, color: isCancelled ? "var(--ink-muted)" : "#2dd4bf" }}
+                    />
+                    <span>{scheduleLabel}</span>
+                    {apt.service_type && (
+                      <span style={{ color: "var(--ink-secondary)", fontWeight: 400 }}>· {apt.service_type}</span>
+                    )}
                   </div>
 
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    <span className="mono">
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 11.5,
+                      color: "var(--ink-muted)",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span className="mono" title={apt.created_at ?? undefined}>
                       {apt.id}
-                      {!verifiedPatientId && apt.patient_name ? ` · ${apt.patient_name}` : ""}
+                      {bookedLabel ? ` · Booked ${bookedLabel}` : ""}
                     </span>
                     {wasUpdatedNow && (
                       <span style={{ color: "#2dd4bf", fontWeight: 600, fontSize: 11.5 }}>Updated live</span>

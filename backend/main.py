@@ -259,7 +259,7 @@ RATE_LIMIT_DOCTOR_LOGIN = 5
 RATE_LIMIT_STRICT = 20
 RATE_LIMIT_STANDARD = 60
 _INTERNAL_PREFIX = "/api/internal/"
-_POLL_PREFIXES = ("/api/overview", "/api/session/", "/api/doctors/public")
+_POLL_PREFIXES = ("/api/overview", "/api/appointments", "/api/session/", "/api/doctors/public")
 RATE_LIMIT_INTERNAL = 240
 RATE_LIMIT_POLL = 360
 _STRICT_PREFIXES = (
@@ -469,6 +469,7 @@ class UsageIngest(BaseModel):
     resolved: int = Field(default=1, ge=0, le=1)
     resolution_type: str = Field(default="AUTO_RESOLVED", min_length=1, max_length=64)
     status: str = Field(default="RESOLVED", min_length=1, max_length=32)
+    final: bool = True
 
 
 class DoctorLoginRequest(BaseModel):
@@ -593,7 +594,7 @@ def start_call(dry_run: bool = False) -> dict[str, Any]:
         speech_provider=status["speech_provider"],
         llm_provider=status["llm_provider"],
     )
-    call_secret = clinic.issue_call_secret(session_token)
+    call_secret = clinic.issue_call_secret(session_token, require_secret=not dry_run)
     url, _, _ = _livekit_env()
     if dry_run or not _livekit_ready():
         return {
@@ -625,8 +626,37 @@ def start_call(dry_run: bool = False) -> dict[str, Any]:
     }
 
 
+def _is_valid_operator_key(x_operator_key: str | None) -> bool:
+    return bool(x_operator_key and secrets.compare_digest(x_operator_key, _expected_operator_key()))
+
+
+def _authorize_session_read(
+    session_token: str | None,
+    x_operator_key: str | None,
+    x_call_secret: str | None,
+    *,
+    strict_secret: bool = False,
+) -> bool:
+    """Verify caller holds session capability (or operator key) before reading session/patient data."""
+    if not session_token:
+        return False
+    if _is_valid_operator_key(x_operator_key):
+        return True
+    if clinic.verify_call_secret(session_token, x_call_secret):
+        return True
+    if strict_secret and clinic.has_call_secret(session_token):
+        return False
+    return not clinic.is_private_session(session_token)
+
+
 @app.get("/api/session/{session_token}")
-def get_session(session_token: str) -> dict[str, Any]:
+def get_session(
+    session_token: str,
+    x_operator_key: str | None = Header(default=None, alias="X-Operator-Key"),
+    x_call_secret: str | None = Header(default=None, alias="X-Call-Secret"),
+) -> dict[str, Any]:
+    if not _authorize_session_read(session_token, x_operator_key, x_call_secret):
+        raise HTTPException(status_code=401, detail="Active session capability required.")
     with db_lock(conn):
         sess = conn.execute("SELECT * FROM call_sessions WHERE session_token = ?", (session_token,)).fetchone()
         if not sess:
@@ -654,17 +684,45 @@ def _scrub_handoff_summary(summary: dict[str, Any], is_operator: bool) -> dict[s
     if is_operator:
         return summary
     out = dict(summary)
+    out.pop("recent_tool_outcomes", None)
     raw_phone = out.pop("caller_phone", None)
     if isinstance(raw_phone, str) and len(raw_phone) >= 4:
         out["caller_phone_masked"] = f"******{raw_phone[-4:]}"
     return out
 
 
+@app.get("/api/appointments")
+def get_scoped_appointments(
+    session_token: str | None = None,
+    x_operator_key: str | None = Header(default=None, alias="X-Operator-Key"),
+    x_call_secret: str | None = Header(default=None, alias="X-Call-Secret"),
+) -> dict[str, Any]:
+    """Return appointments strictly scoped to the verified caller of session_token."""
+    if not session_token:
+        raise HTTPException(status_code=401, detail="Verified call session required.")
+    if not _authorize_session_read(session_token, x_operator_key, x_call_secret, strict_secret=True):
+        raise HTTPException(status_code=401, detail="Active session capability required.")
+    patient_id = clinic.get_verified_patient_id(session_token)
+    if not patient_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Caller identity must be verified first using registered phone number and 4-digit PIN.",
+        )
+    return {
+        "ok": True,
+        "verified": True,
+        "patient_id": patient_id,
+        "appointments": clinic.list_session_appointments(session_token),
+    }
+
+
 @app.get("/api/overview")
 def overview(
+    session_token: str | None = None,
     x_operator_key: str | None = Header(default=None, alias="X-Operator-Key"),
+    x_call_secret: str | None = Header(default=None, alias="X-Call-Secret"),
 ) -> dict[str, Any]:
-    is_operator = bool(x_operator_key and secrets.compare_digest(x_operator_key, _expected_operator_key()))
+    is_operator = _is_valid_operator_key(x_operator_key)
     with db_lock(conn):
         sessions = conn.execute("SELECT * FROM call_sessions ORDER BY created_at DESC").fetchall()
         lat_rows = conn.execute(
@@ -676,26 +734,23 @@ def overview(
         spoken_false_row = conn.execute(
             "SELECT COUNT(*) FROM call_events WHERE event_type = 'false_confirmation'"
         ).fetchone()
-        appointments = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT a.id, a.patient_id, p.name AS patient_name, d.name AS doctor_name,
-                       a.service_type, a.slot_id, s.date_label, s.time_label, a.status
-                FROM appointments a
-                JOIN patients p ON p.id = a.patient_id
-                JOIN doctors d ON d.id = a.doctor_id
-                JOIN slots s ON s.id = a.slot_id
-                ORDER BY a.updated_at DESC
-                LIMIT 20
-                """
-            ).fetchall()
-        ]
         handoff_rows = conn.execute("SELECT * FROM handoff_tickets ORDER BY created_at DESC LIMIT 15").fetchall()
         prop_rows = conn.execute("SELECT * FROM improvement_proposals ORDER BY created_at DESC").fetchall()
         active_cfg = conn.execute("SELECT version_id FROM config_versions WHERE active = 1").fetchone()
         ticket_counts = summarize_ticket_counts(conn)
     doctors = clinic.list_public_doctors()
+    appointments: list[dict[str, Any]] = []
+    if session_token and _authorize_session_read(session_token, x_operator_key, x_call_secret):
+        appointments = clinic.list_session_appointments(session_token)
+
+    public_active_session_token = (
+        (sessions[0]["session_token"] if sessions else None)
+        if is_operator
+        else next(
+            (s["session_token"] for s in sessions if not clinic.is_private_session(s["session_token"])),
+            None,
+        )
+    )
 
     total_calls = len(sessions)
     resolved_calls = sum(1 for s in sessions if s["resolved"] == 1)
@@ -708,8 +763,14 @@ def overview(
         for p in parsed_lats
         if p.get("turn_ms") is not None
     )
-    p50 = round(latencies[len(latencies) // 2], 1) if latencies else None
-    p95 = round(latencies[min(len(latencies) - 1, int(0.95 * (len(latencies) - 1)))], 1) if latencies else None
+    if latencies:
+        p50 = round(latencies[len(latencies) // 2], 1)
+        p95 = round(latencies[min(len(latencies) - 1, int(0.95 * (len(latencies) - 1)))], 1)
+    else:
+        sess_p50 = sorted(float(s["p50_latency_ms"]) for s in sessions if s["p50_latency_ms"] is not None)
+        sess_p95 = sorted(float(s["p95_latency_ms"]) for s in sessions if s["p95_latency_ms"] is not None)
+        p50 = round(sess_p50[len(sess_p50) // 2], 1) if sess_p50 else None
+        p95 = round(sess_p95[len(sess_p95) - 1], 1) if sess_p95 else None
     latest_waterfall = parsed_lats[-1] if parsed_lats else None
 
     blocked_claims = false_conf_row[0] if false_conf_row else 0
@@ -758,7 +819,7 @@ def overview(
         "handoff_tickets": handoffs,
         "proposals": proposals,
         "active_config_version": active_cfg["version_id"] if active_cfg else "v1",
-        "active_session_token": sessions[0]["session_token"] if sessions else None,
+        "active_session_token": public_active_session_token,
     }
 
 
@@ -995,30 +1056,57 @@ def ingest_event(session_token: str, body: EventIngest) -> dict[str, bool]:
 def ingest_usage(session_token: str, body: UsageIngest) -> dict[str, bool]:
     clinic.register_session(session_token=session_token, room_name="worker-room")
     with immediate_tx(conn):
-        conn.execute(
-            """
-            UPDATE call_sessions
-            SET stt_seconds = ?, tts_chars = ?, llm_input_tokens = ?, llm_cached_tokens = ?,
-                llm_output_tokens = ?, total_cost_usd = ?, p50_latency_ms = ?, p95_latency_ms = ?,
-                resolved = ?, resolution_type = ?, status = ?, ended_at = ?
-            WHERE session_token = ?
-            """,
-            (
-                body.stt_seconds,
-                body.tts_chars,
-                body.llm_input_tokens,
-                body.llm_cached_tokens,
-                body.llm_output_tokens,
-                body.total_cost_usd,
-                body.p50_latency_ms,
-                body.p95_latency_ms,
-                body.resolved,
-                body.resolution_type,
-                body.status,
-                now_ist_iso(),
-                session_token,
-            ),
-        )
+        if body.final:
+            conn.execute(
+                """
+                UPDATE call_sessions
+                SET stt_seconds = ?, tts_chars = ?, llm_input_tokens = ?, llm_cached_tokens = ?,
+                    llm_output_tokens = ?, total_cost_usd = ?, p50_latency_ms = ?, p95_latency_ms = ?,
+                    resolved = ?, resolution_type = ?, status = ?, ended_at = ?
+                WHERE session_token = ?
+                """,
+                (
+                    body.stt_seconds,
+                    body.tts_chars,
+                    body.llm_input_tokens,
+                    body.llm_cached_tokens,
+                    body.llm_output_tokens,
+                    body.total_cost_usd,
+                    body.p50_latency_ms,
+                    body.p95_latency_ms,
+                    body.resolved,
+                    body.resolution_type,
+                    body.status,
+                    now_ist_iso(),
+                    session_token,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE call_sessions
+                SET stt_seconds = ?, tts_chars = ?, llm_input_tokens = ?, llm_cached_tokens = ?,
+                    llm_output_tokens = ?, total_cost_usd = ?, p50_latency_ms = COALESCE(?, p50_latency_ms),
+                    p95_latency_ms = COALESCE(?, p95_latency_ms),
+                    resolved = MAX(resolved, ?),
+                    resolution_type = CASE WHEN resolved = 1 THEN resolution_type ELSE ? END,
+                    status = CASE WHEN status IN ('HANDED_OFF', 'CALLBACK_PENDING') THEN status ELSE 'ACTIVE' END
+                WHERE session_token = ?
+                """,
+                (
+                    body.stt_seconds,
+                    body.tts_chars,
+                    body.llm_input_tokens,
+                    body.llm_cached_tokens,
+                    body.llm_output_tokens,
+                    body.total_cost_usd,
+                    body.p50_latency_ms,
+                    body.p95_latency_ms,
+                    body.resolved,
+                    body.resolution_type,
+                    session_token,
+                ),
+            )
     return {"ok": True}
 
 
@@ -1035,7 +1123,7 @@ def reset_demo() -> dict[str, str]:
 
 # Serve built Vite static bundle in production if present
 _dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist"
-if _dist_dir.exists():
+if (_dist_dir / "assets").is_dir() and (_dist_dir / "index.html").is_file():
     app.mount("/assets", StaticFiles(directory=str(_dist_dir / "assets")), name="assets")
 
     @app.get("/")

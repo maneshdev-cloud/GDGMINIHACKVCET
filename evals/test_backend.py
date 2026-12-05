@@ -1595,5 +1595,140 @@ def test_deepgram_ttsv2_flux_marathi_routing_stt_hints_and_aura_fallback(monkeyp
     assert "पाचशे रुपये" in agent.instructions
 
 
+def test_strict_patient_data_isolation_and_appointment_dates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify strict API/DB-level patient data isolation and full date/time metadata with 0 external tokens."""
+    import importlib
+    from fastapi.testclient import TestClient
+    import backend.main as bm
+
+    monkeypatch.setenv("VERIDESK_DB_PATH", str(tmp_path / "isolation_test.db"))
+    monkeypatch.setenv("OPERATOR_KEY", "test-op-isolation")
+    importlib.reload(bm)
+    client = TestClient(bm.app)
+    svc = bm.clinic
+
+    try:
+        # 1. Public / unverified /api/overview exposes 0 patient appointments while returning public doctors
+        #    and zero fake/dummy telemetry when 0 calls have occurred yet.
+        pub_ov = client.get("/api/overview")
+        assert pub_ov.status_code == 200
+        pub_data = pub_ov.json()
+        assert pub_data["appointments"] == []
+        assert len(pub_data["doctors"]) == 3
+        assert pub_data["metrics"]["total_calls"] == 0
+        assert pub_data["metrics"]["resolved_calls"] == 0
+        assert pub_data["metrics"]["total_cost_usd"] == 0.0
+        assert pub_data["metrics"]["cost_per_resolved_call_usd"] is None
+        assert pub_data["metrics"]["p50_latency_ms"] is None
+        assert pub_data["metrics"]["p95_latency_ms"] is None
+        assert pub_data["metrics"]["latest_waterfall"] is None
+        assert pub_data["metrics"]["task_completion_rate_pct"] is None
+        assert client.get("/api/appointments").status_code == 401
+
+        # 2. Live call sessions (dry_run=False) stay private & unverified returns [] appointments
+        call_a = client.post("/api/call/start").json()
+        sess_a = call_a["session_token"]
+        sec_a = call_a["call_secret"]
+        hdr_a = {"X-Call-Secret": sec_a}
+
+        pub_after_start = client.get("/api/overview").json()
+        assert pub_after_start["appointments"] == []
+        assert pub_after_start["active_session_token"] != sess_a
+
+        # Before verifying identity, caller has 0 appointments and /api/appointments rejects 401
+        pre_ver_ov = client.get("/api/overview", params={"session_token": sess_a}, headers=hdr_a).json()
+        assert pre_ver_ov["appointments"] == []
+        assert client.get("/api/appointments", params={"session_token": sess_a}, headers=hdr_a).status_code == 401
+
+        # 3. Verify Patient A (PAT-101 Aarav Kulkarni) -> strictly isolated + IDOR blocked without secret
+        assert svc.verify_caller(sess_a, "9820111222", "1234")["verified"] is True
+
+        # Unauthorized device knowing sess_a without X-Call-Secret gets 0 appointments / 401
+        assert client.get(f"/api/session/{sess_a}").status_code == 401
+        assert client.get("/api/appointments", params={"session_token": sess_a}).status_code == 401
+        assert client.get("/api/overview", params={"session_token": sess_a}).json()["appointments"] == []
+
+        # Authorized Patient A sees ONLY PAT-101 bookings (never PAT-102 / APT-1002) with date & time intact
+        ov_a = client.get("/api/overview", params={"session_token": sess_a}, headers=hdr_a).json()
+        appts_a_res = client.get("/api/appointments", params={"session_token": sess_a}, headers=hdr_a)
+        assert appts_a_res.status_code == 200
+        appts_a = appts_a_res.json()["appointments"]
+        assert appts_a == ov_a["appointments"]
+        assert len(appts_a) >= 1
+        assert all(a["patient_id"] == "PAT-101" for a in appts_a)
+        assert any(a["id"] == "APT-1001" for a in appts_a)
+        assert not any(a["id"] == "APT-1002" or a["patient_id"] == "PAT-102" for a in appts_a)
+        for a in appts_a:
+            assert isinstance(a["date_label"], str) and len(a["date_label"]) > 0
+            assert isinstance(a["time_label"], str) and len(a["time_label"]) > 0
+            assert isinstance(a["start_iso"], str) and len(a["start_iso"]) >= 10
+            assert isinstance(a["created_at"], str) and len(a["created_at"]) >= 10
+
+        # Also verify Patient B (PAT-102 Sneha Patil) on a second session never sees PAT-101 bookings
+        call_b = client.post("/api/call/start").json()
+        sess_b = call_b["session_token"]
+        hdr_b = {"X-Call-Secret": call_b["call_secret"]}
+        assert svc.verify_caller(sess_b, "9820333444", "5678")["verified"] is True
+        appts_b = client.get("/api/appointments", params={"session_token": sess_b}, headers=hdr_b).json()["appointments"]
+        assert len(appts_b) == 1
+        assert appts_b[0]["id"] == "APT-1002"
+        assert appts_b[0]["patient_id"] == "PAT-102"
+        assert not any(a["patient_id"] == "PAT-101" for a in appts_b)
+
+        # Cross-session capability check: Patient A's secret cannot read Patient B's scoped records
+        assert client.get("/api/appointments", params={"session_token": sess_b}, headers=hdr_a).status_code == 401
+
+        # 4. Newly registered Patient C naturally gets [] until they book, then sees ONLY their own booking
+        call_c = client.post("/api/call/start").json()
+        sess_c = call_c["session_token"]
+        hdr_c = {"X-Call-Secret": call_c["call_secret"]}
+        reg_c = svc.register_patient(sess_c, "Meera Deshmukh", "9876543219", "2468")
+        assert reg_c["verified"] is True
+        pid_c = reg_c["patient_id"]
+        assert client.get("/api/appointments", params={"session_token": sess_c}, headers=hdr_c).json()["appointments"] == []
+
+        slot_c = svc.list_available_slots("Mehta")["slots"][0]["slot_id"]
+        booked_c = svc.book_appointment(sess_c, slot_c, confirmed=True, idempotency_key="iso-book-c")
+        assert booked_c["ok"] is True and booked_c["db_verified"] is True
+        appts_c = client.get("/api/appointments", params={"session_token": sess_c}, headers=hdr_c).json()["appointments"]
+        assert len(appts_c) == 1
+        assert appts_c[0]["patient_id"] == pid_c
+        assert appts_c[0]["id"] == booked_c["booking_id"]
+        assert appts_c[0]["start_iso"] and appts_c[0]["created_at"]
+
+        # 5. Live incremental usage telemetry (final=False) updates real measured usage/cost while keeping ACTIVE
+        op_hdr = {"X-Operator-Key": "test-op-isolation"}
+        inc_res = client.post(
+            f"/api/internal/session/{sess_c}/usage",
+            headers=op_hdr,
+            json={
+                "stt_seconds": 12.5,
+                "tts_chars": 240,
+                "llm_input_tokens": 900,
+                "llm_cached_tokens": 600,
+                "llm_output_tokens": 110,
+                "total_cost_usd": 0.00895,
+                "p50_latency_ms": 510.0,
+                "p95_latency_ms": 510.0,
+                "resolved": 1,
+                "resolution_type": "AUTO_RESOLVED",
+                "status": "ACTIVE",
+                "final": False,
+            },
+        )
+        assert inc_res.status_code == 200
+        sess_mid = client.get(f"/api/session/{sess_c}", headers=hdr_c).json()["session"]
+        assert sess_mid["status"] == "ACTIVE"
+        assert sess_mid["ended_at"] is None
+        assert sess_mid["total_cost_usd"] == pytest.approx(0.00895)
+        ov_mid = client.get("/api/overview", params={"session_token": sess_c}, headers=hdr_c).json()["metrics"]
+        assert ov_mid["total_cost_usd"] == pytest.approx(0.00895)
+        assert ov_mid["p50_latency_ms"] == 510.0
+        assert ov_mid["p95_latency_ms"] == 510.0
+    finally:
+        bm.conn.close()
+
+
+
 
 

@@ -242,6 +242,10 @@ async def run_simulation(args: argparse.Namespace) -> None:
             _verify_endpoint(client, f"{frontend_url}/", logger)
             _verify_endpoint(client, f"{frontend_url}/api/health", logger)
             overview_before = _verify_endpoint(client, f"{base_url}/api/overview", logger).json()
+            if overview_before.get("appointments"):
+                raise RuntimeError(
+                    f"Unverified /api/overview leaked patient appointments: {overview_before.get('appointments')}"
+                )
 
             if args.reset:
                 reset_resp = client.post(f"{base_url}/api/demo/reset", headers=op_headers)
@@ -258,6 +262,7 @@ async def run_simulation(args: argparse.Namespace) -> None:
             if not start_data.get("zero_token") or start_data.get("token") is not None:
                 raise RuntimeError(f"Expected zero_token=True and token=None, got: {start_data}")
             session_token = str(start_data["session_token"])
+            call_secret = str(start_data.get("call_secret") or "")
             logger.log(f"Active zero-token session_token={session_token} room={start_data['room_name']} (LiveKit tokens minted: 0)")
             logger.log(f"Overview active_session_token check pending browser poll (1000ms)")
 
@@ -288,7 +293,9 @@ async def run_simulation(args: argparse.Namespace) -> None:
                             logger.log(f"HTTP POST {base_url}/api/demo/reset -> HTTP {reset_resp.status_code}")
                             start_resp = client.post(f"{base_url}/api/call/start?dry_run=true")
                             logger.log(f"HTTP POST {base_url}/api/call/start?dry_run=true -> HTTP {start_resp.status_code}")
-                            session_token = str(start_resp.json()["session_token"])
+                            start_refreshed = start_resp.json()
+                            session_token = str(start_refreshed["session_token"])
+                            call_secret = str(start_refreshed.get("call_secret") or "")
                             logger.log(f"Refreshed zero-token session_token={session_token}")
 
             # Open fresh MCP session bound to final session_token (guaranteed >= 2 open slots)
@@ -912,7 +919,12 @@ async def run_simulation(args: argparse.Namespace) -> None:
                             pause_sec=pause_sec,
                             logger=logger,
                         )
-                        overview_resp = client.get(f"{base_url}/api/overview", timeout=10.0)
+                        overview_resp = client.get(
+                            f"{base_url}/api/overview",
+                            params={"session_token": session_token},
+                            headers={"X-Call-Secret": call_secret},
+                            timeout=10.0,
+                        )
                         if overview_resp.status_code != 200:
                             raise RuntimeError(f"/api/overview returned {overview_resp.status_code}")
                         overview_appts = overview_resp.json().get("appointments", [])
@@ -932,8 +944,8 @@ async def run_simulation(args: argparse.Namespace) -> None:
                     "llm_cached_tokens": 0,
                     "llm_output_tokens": 0,
                     "total_cost_usd": 0.0,
-                    "p50_latency_ms": 145.0,
-                    "p95_latency_ms": 180.0,
+                    "p50_latency_ms": None,
+                    "p95_latency_ms": None,
                     "resolved": 1,
                     "resolution_type": "ZERO_TOKEN_SIM",
                     "status": "RESOLVED",
@@ -946,7 +958,12 @@ async def run_simulation(args: argparse.Namespace) -> None:
             # ------------------------------------------------------------------
             logger.log("--- Final Audit: API & SQLite Receipt Verification ---")
             sess_snap = _verify_endpoint(client, f"{base_url}/api/session/{session_token}", logger).json()
-            overview_after = _verify_endpoint(client, f"{base_url}/api/overview", logger).json()
+            overview_after = client.get(
+                f"{base_url}/api/overview",
+                params={"session_token": session_token},
+                headers={"X-Call-Secret": call_secret},
+                timeout=10.0,
+            ).json()
 
             db_path = get_db_path()
             ro_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)

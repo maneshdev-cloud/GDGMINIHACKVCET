@@ -82,6 +82,7 @@ class ClinicService:
         self.conn = conn
         self.chaos = chaos or ChaosState()
         self._session_secrets: dict[str, str] = {}
+        self._private_sessions: set[str] = set()
         self._pin_lock = threading.Lock()
         self._failed_pin_attempts: dict[str, list[float]] = {}
         self._doctor_lock = threading.Lock()
@@ -92,17 +93,34 @@ class ClinicService:
         """Clear cached call secrets, PIN failures, doctor tokens, and login lockouts on demo reset."""
         with self._pin_lock:
             self._session_secrets.clear()
+            self._private_sessions.clear()
             self._failed_pin_attempts.clear()
         with self._doctor_lock:
             self._doctor_sessions.clear()
             self._doctor_login_failures.clear()
 
-    def issue_call_secret(self, session_token: str) -> str:
+    def issue_call_secret(self, session_token: str, *, require_secret: bool = False) -> str:
         """Mint a per-session secret capability held only by the initiating caller browser."""
         secret = secrets.token_urlsafe(24)
         with self._pin_lock:
             self._session_secrets[session_token] = secret
+            if require_secret:
+                self._private_sessions.add(session_token)
         return secret
+
+    def has_call_secret(self, session_token: str | None) -> bool:
+        """Return True if a call capability secret was minted for session_token."""
+        if not session_token:
+            return False
+        with self._pin_lock:
+            return session_token in self._session_secrets
+
+    def is_private_session(self, session_token: str | None) -> bool:
+        """Return True if session_token belongs to a non-dry-run live call requiring capability checks."""
+        if not session_token:
+            return False
+        with self._pin_lock:
+            return session_token in self._private_sessions
 
     def verify_call_secret(self, session_token: str | None, candidate: str | None) -> bool:
         """Constant-time check that caller holds the secret minted for session_token."""
@@ -1142,6 +1160,41 @@ class ClinicService:
         ]
         return parse_caller_query(utterance, available_start_isos=all_dates)
 
+    def get_verified_patient_id(self, session_token: str | None) -> str | None:
+        """Return verified_patient_id bound server-side to session_token, or None if unverified."""
+        if not session_token:
+            return None
+        with db_lock(self.conn):
+            row = self.conn.execute(
+                "SELECT verified_patient_id FROM call_sessions WHERE session_token = ?",
+                (session_token,),
+            ).fetchone()
+        pid = row["verified_patient_id"] if row else None
+        return str(pid) if pid else None
+
+    def list_session_appointments(self, session_token: str | None) -> list[dict[str, Any]]:
+        """Return appointments strictly scoped to the verified caller's patient_id (empty if unverified)."""
+        patient_id = self.get_verified_patient_id(session_token)
+        if not patient_id:
+            return []
+        with db_lock(self.conn):
+            rows = self.conn.execute(
+                """
+                SELECT a.id, a.patient_id, p.name AS patient_name, d.name AS doctor_name,
+                       a.service_type, a.slot_id, s.start_iso, s.date_label, s.time_label,
+                       a.status, a.created_at, a.updated_at
+                FROM appointments a
+                JOIN patients p ON p.id = a.patient_id
+                JOIN doctors d ON d.id = a.doctor_id
+                JOIN slots s ON s.id = a.slot_id
+                WHERE a.patient_id = ?
+                ORDER BY s.start_iso ASC, a.updated_at DESC
+                LIMIT 50
+                """,
+                (patient_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def list_my_appointments(self, session_token: str) -> dict[str, Any]:
         """List appointments exclusively for the server-verified patient."""
         patient_id, err = self._require_verified_patient(session_token)
@@ -1151,8 +1204,9 @@ class ClinicService:
         with db_lock(self.conn):
             rows = self.conn.execute(
                 """
-                SELECT a.id AS appointment_id, a.status, a.service_type, a.slot_id,
-                       d.name AS doctor_name, d.fee_inr, s.date_label, s.time_label, s.start_iso, a.notes
+                SELECT a.id AS appointment_id, a.patient_id, a.status, a.service_type, a.slot_id,
+                       d.name AS doctor_name, d.fee_inr, s.date_label, s.time_label, s.start_iso,
+                       a.notes, a.created_at, a.updated_at
                 FROM appointments a
                 JOIN doctors d ON d.id = a.doctor_id
                 JOIN slots s ON s.id = a.slot_id
