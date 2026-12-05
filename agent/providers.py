@@ -151,12 +151,12 @@ def get_provider_status() -> dict[str, Any]:
 
 
 def load_fast_vad() -> vad.VAD:
-    """Load Silero VAD with snappy silence thresholds tuned for low first-audio latency."""
+    """Load Silero VAD tuned to pick up soft voices reliably without missing short turns."""
     return silero.VAD.load(
         min_speech_duration=0.05,
         min_silence_duration=0.35,
-        prefix_padding_duration=0.3,
-        activation_threshold=0.5,
+        prefix_padding_duration=0.25,
+        activation_threshold=0.38,
     )
 
 
@@ -172,15 +172,6 @@ def build_stt(speech_provider: str | None = None) -> stt.STT:
             vad_min_silence_ms=300,
         )
     stt_model = os.getenv("DEEPGRAM_STT_MODEL", "nova-3")
-    clinic_keyterms = [
-        "consultation",
-        "fees",
-        "appointment",
-        "Dr. Mehta",
-        "Dr. Sharma",
-        "Dr. Nair",
-        "VeriDesk",
-    ]
     stt_kwargs: dict[str, Any] = {
         "model": stt_model,
         "language": "multi",
@@ -188,25 +179,19 @@ def build_stt(speech_provider: str | None = None) -> stt.STT:
         "interim_results": True,
         "no_delay": True,
         "vad_events": True,
-        "endpointing_ms": 150,
+        "endpointing_ms": 250,
     }
     try:
         stt_params = inspect.signature(deepgram.STT.__init__).parameters
         if "language_hint" in stt_params:
             stt_kwargs["language_hint"] = ["en", "hi", "mr"]
-        if "keyterm" in stt_params and str(stt_model).strip().lower().startswith("nova-3"):
-            stt_kwargs["keyterm"] = clinic_keyterms
     except (TypeError, ValueError):
         pass
     try:
         return deepgram.STT(**stt_kwargs)
     except (TypeError, ValueError):
-        stt_kwargs.pop("keyterm", None)
-        try:
-            return deepgram.STT(**stt_kwargs)
-        except TypeError:
-            stt_kwargs.pop("language_hint", None)
-            return deepgram.STT(**stt_kwargs)
+        stt_kwargs.pop("language_hint", None)
+        return deepgram.STT(**stt_kwargs)
 
 
 def resolve_deepgram_tts_model(language: str = "en") -> str:
@@ -384,22 +369,23 @@ def build_vad_and_turn_handling(
     }
     interruption_cfg = {
         "enabled": True,
-        "min_duration": 0.5,
-        "min_words": 2,
+        "min_duration": 0.35,
+        "min_words": 1,
         "resume_false_interruption": True,
     }
     if provider == "sarvam":
         # Sarvam STTRealtime performs server-side VAD.
         return None, {
             "turn_detection": "stt",
-            "endpointing": {"mode": "fixed", "min_delay": 0.2, "max_delay": 2.0},
+            "endpointing": {"mode": "fixed", "min_delay": 0.2, "max_delay": 1.6},
             "preemptive_generation": preemptive_cfg,
             "interruption": interruption_cfg,
         }
 
+    # Use fast local Silero VAD + STT final-transcript fallback (zero remote TurnDetector EOU stalls).
     return (prewarmed_vad if prewarmed_vad is not None else load_fast_vad()), {
-        "turn_detection": inference.TurnDetector(version="v1-mini", local_fallback=True),
-        "endpointing": {"mode": "fixed", "min_delay": 0.25, "max_delay": 2.2},
+        "turn_detection": "vad",
+        "endpointing": {"mode": "fixed", "min_delay": 0.25, "max_delay": 1.4},
         "preemptive_generation": preemptive_cfg,
         "interruption": interruption_cfg,
     }

@@ -346,7 +346,7 @@ async def entrypoint(ctx: JobContext) -> None:
         tts=tts_inst,
         turn_handling=effective_turn_handling,
         preemptive_generation=True,
-        aec_warmup_duration=0.4,
+        aec_warmup_duration=0.0,
         max_tool_steps=5,
     )
     room_options = room_io.RoomOptions(

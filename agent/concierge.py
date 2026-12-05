@@ -1335,7 +1335,7 @@ class ClinicConcierge(Agent):
             except Exception:
                 tts_model = ""
             pending = ""
-            incomplete_re = re.compile(r"(?:\bDr|\bRs|\bM\.?D?|\bA(?:\s*\.?\s*P(?:\s*\.?\s*E)?)?)$|\([^)]*$", re.IGNORECASE)
+            incomplete_re = re.compile(r"(?:\bDr|\bRs|\bM\.?D?)$", re.IGNORECASE)
             async for chunk in text:
                 if self.on_hold:
                     return

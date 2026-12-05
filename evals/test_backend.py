@@ -1579,8 +1579,7 @@ def test_deepgram_ttsv2_flux_marathi_routing_stt_hints_and_aura_fallback(monkeyp
     stt_inst = build_stt("deepgram")
     assert stt_inst._opts.language == "multi"
     assert getattr(stt_inst._opts, "language_hint", None) == ["en", "hi", "mr"]
-    dg_keyterms = getattr(stt_inst._opts, "keyterm", []) or []
-    assert {"consultation", "fees", "appointment", "VeriDesk"}.issubset(set(dg_keyterms))
+    assert getattr(stt_inst._opts, "endpointing_ms", None) == 250
 
     # Graceful fallback to aura-2 when TTSv2 raises
     def _boom(*_a, **_kw):
@@ -1962,9 +1961,15 @@ async def test_standby_preconnect_tts_smoothing_sarvam_wav_routing_and_marathi_n
     dg_tts = build_tts("deepgram")
     assert isinstance(getattr(dg_tts._opts, "word_tokenizer", None), tokenize.basic.SentenceTokenizer)
 
+    from agent.providers import build_vad_and_turn_handling
+
+    _, th = build_vad_and_turn_handling("deepgram")
+    assert th["turn_detection"] == "vad"
+    assert th["interruption"]["min_words"] == 1
+
     worker_src = Path(__file__).resolve().parents[1] / "agent" / "worker.py"
     worker_text = worker_src.read_text(encoding="utf-8")
-    assert "aec_warmup_duration=0.4" in worker_text
+    assert "aec_warmup_duration=0.0" in worker_text
     assert "pre_connect_audio=False" in worker_text
     assert "transcription_speed_factor=1.0" in worker_text
 
